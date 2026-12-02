@@ -29,8 +29,17 @@ async function openWithBreaker(
     spec?: AcpLaunchSpec
     prior?: AcpReopenFailureCause
     failures?: ReturnType<typeof createAcpReopenFailures>
-    resume?: (frame: BreakerFrame, agent: AcpScriptedAgent, connection: FakeAcpChild) => void
+    resume?: (
+      frame: BreakerFrame,
+      agent: AcpScriptedAgent,
+      connection: FakeAcpChild,
+      child: BreakerChild
+    ) => void
     newSession?: (frame: BreakerFrame, agent: AcpScriptedAgent, child: BreakerChild) => void
+    /** Advertises session listing and answers `session/list`. */
+    listSessions?: (frame: BreakerFrame, agent: AcpScriptedAgent, child: BreakerChild) => void
+    /** Sees each session-open attempt's failure after it settled, in order from 1. */
+    startFailed?: (attempt: number, connection: FakeAcpChild) => void
     kept?: boolean
     abandoned?: () => boolean
   } = {}
@@ -44,7 +53,9 @@ async function openWithBreaker(
   agent.on('initialize', (frame) =>
     agent.reply(frame, {
       protocolVersion: 1,
-      agentCapabilities: { sessionCapabilities: { resume: {} } }
+      agentCapabilities: {
+        sessionCapabilities: { resume: {}, ...(input.listSessions ? { list: {} } : {}) }
+      }
     })
   )
   const connection = new FakeAcpChild(
@@ -62,8 +73,26 @@ async function openWithBreaker(
     connection,
     spec
   }
+  const listSessions = input.listSessions
+  if (listSessions) {
+    agent.on('session/list', (frame) => listSessions(frame, agent, child))
+  }
+  const startFailed = input.startFailed
+  if (startFailed) {
+    const start = connection.start.bind(connection)
+    let attempts = 0
+    connection.start = async (...args) => {
+      try {
+        return await start(...args)
+      } catch (error) {
+        attempts += 1
+        startFailed(attempts, connection)
+        throw error
+      }
+    }
+  }
   agent.on('session/resume', (frame) =>
-    input.resume ? input.resume(frame, agent, connection) : agent.reply(frame, { models })
+    input.resume ? input.resume(frame, agent, connection, child) : agent.reply(frame, { models })
   )
   agent.on('session/new', (frame) =>
     input.newSession
@@ -159,6 +188,15 @@ type BreakerChild = {
   connection: FakeAcpChild
   spec: AcpLaunchSpec
 }
+
+/** Antigravity, with a dialect that reads every refusal as the session living in another folder. */
+const inOtherFolderSpec: AcpLaunchSpec = {
+  ...ANTIGRAVITY_LAUNCH_SPEC,
+  dialect: { ...ANTIGRAVITY_LAUNCH_SPEC.dialect, sessionInOtherFolder: () => true }
+}
+
+const cwdOf = (params: unknown): unknown =>
+  typeof params === 'object' && params !== null && 'cwd' in params ? params.cwd : undefined
 
 const outageAnswer = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
   agent.fail(frame, -32603, 'Internal error', { errorName: 'ServerUnavailable' })
@@ -331,5 +369,111 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(acpReplacementFailed(run.error)).toBe(true)
     expect(savedSessionReopenFailed(run.error)).toBe(false)
     expect(run.actions).toEqual(['skip-reopen'])
+  })
+
+  it('never replaces in place once the agent ended with its outage answer (C1-A)', async () => {
+    const run = await openWithBreaker({
+      prior: 'outage',
+      resume: (frame, agent) => outageAnswer(agent, frame),
+      // The last retry's outage answer settles, then the agent exits.
+      startFailed: (attempt, connection) => attempt === 3 && connection.exit()
+    })
+    expect(run.methods).not.toContain('session/new')
+    expect(run.actions).toEqual(['retry-saved', 'counted'])
+    expect(run.error).toBeInstanceOf(AgentSessionStartFailure)
+    expect(run.error).toMatchObject({ retry: 'never', cause: expect.any(AcpAgentError) })
+    expect(savedSessionReopenFailed(run.error)).toBe(true)
+  })
+
+  it('never probes another folder on a connection whose agent ended (C1-E)', async () => {
+    const run = await openWithBreaker({
+      spec: inOtherFolderSpec,
+      resume: (frame, agent) => outageAnswer(agent, frame),
+      listSessions: (frame, agent) => agent.reply(frame, { sessions: [] }),
+      startFailed: (attempt, connection) => attempt === 3 && connection.exit()
+    })
+    expect(run.methods).not.toContain('session/list')
+    expect(run.entry).toMatchObject({ cause: 'outage', count: 1 })
+  })
+
+  it('counts nothing when the journal closes while reopening (T6(c))', async () => {
+    const run = await openWithBreaker({
+      resume: (_frame, _agent, connection, child) => {
+        child.journalClosed = { reason: 'closed' }
+        connection.exit()
+      }
+    })
+    expect(run.error).toBeDefined()
+    expect(savedSessionReopenFailed(run.error)).toBe(false)
+    expect(run.entry).toBeUndefined()
+    expect(run.actions).toEqual([])
+  })
+
+  it('never tags a replacement failure once the journal closed (T6(c))', async () => {
+    const run = await openWithBreaker({
+      prior: 'timeout',
+      newSession: (frame, agent, child) => {
+        child.journalClosed = { reason: 'closed' }
+        agent.fail(frame, -32603, 'replacement refused')
+      }
+    })
+    expect(run.error).toBeDefined()
+    expect(acpReplacementFailed(run.error)).toBe(false)
+    expect(savedSessionReopenFailed(run.error)).toBe(false)
+    expect(run.actions).toEqual(['skip-reopen'])
+  })
+
+  describe("the shared folder probe's own failures (C1-B, T1(k), H4)", () => {
+    for (const listing of ['outage', 'exit'] as const) {
+      it(`neither counts nor marks an ${listing} while listing sessions`, async () => {
+        const run = await openWithBreaker({
+          spec: inOtherFolderSpec,
+          resume: (frame, agent) => outageAnswer(agent, frame),
+          listSessions: (frame, agent, child) =>
+            listing === 'outage' ? outageAnswer(agent, frame) : child.connection.exit()
+        })
+        expect(run.methods).toContain('session/list')
+        expect(run.methods).not.toContain('session/new')
+        expect(run.error).toBeDefined()
+        expect(savedSessionReopenFailed(run.error)).toBe(false)
+        expect(run.entry).toBeUndefined()
+        expect(run.actions).toEqual([])
+      })
+    }
+
+    it("counts and marks the follow-up reopen's own outage in the listed folder", async () => {
+      const run = await openWithBreaker({
+        spec: inOtherFolderSpec,
+        resume: (frame, agent) => outageAnswer(agent, frame),
+        listSessions: (frame, agent) =>
+          agent.reply(frame, { sessions: [{ sessionId: 'earlier-session', cwd: '/moved' }] })
+      })
+      const reopenedIn = run.frames
+        .filter(({ method }) => method === 'session/resume')
+        .map(({ params }) => cwdOf(params))
+      expect(reopenedIn.at(-1)).toBe('/moved')
+      expect(run.error).toMatchObject({ retry: 'never' })
+      expect(savedSessionReopenFailed(run.error)).toBe(true)
+      expect(run.entry).toMatchObject({ cause: 'outage', count: 1 })
+      expect(run.actions).toEqual(['counted'])
+    })
+
+    it('counts nothing when Orca ends the start during the follow-up reopen', async () => {
+      const run = await openWithBreaker({
+        spec: inOtherFolderSpec,
+        resume: (frame, agent, _connection, child) => {
+          if (cwdOf(frame.params) === '/moved') {
+            child.closeRequested = true
+          }
+          outageAnswer(agent, frame)
+        },
+        listSessions: (frame, agent) =>
+          agent.reply(frame, { sessions: [{ sessionId: 'earlier-session', cwd: '/moved' }] })
+      })
+      expect(run.error).toBeDefined()
+      expect(savedSessionReopenFailed(run.error)).toBe(false)
+      expect(run.entry).toBeUndefined()
+      expect(run.actions).toEqual([])
+    })
   })
 })

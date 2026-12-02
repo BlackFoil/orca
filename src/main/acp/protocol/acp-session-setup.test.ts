@@ -80,3 +80,39 @@ it('never falls back to session/load when session/resume fails even if loadSessi
   ).rejects.toBe(resumeError)
   expect(calls).toEqual(['session/resume'])
 })
+
+it('bounds only the reopen request and never sends its deadline to the agent', async () => {
+  const sent: { method: string; params: unknown; timeoutMs: number | null | undefined }[] = []
+  const request = async <T>(
+    method: string,
+    params: unknown,
+    schema: { parse: (value: unknown) => T },
+    _received?: unknown,
+    timeoutMs?: number | null
+  ): Promise<T> => {
+    sent.push({ method, params, timeoutMs })
+    return schema.parse(method === 'session/new' ? { sessionId: 'fresh' } : {})
+  }
+  const auth = { authMethodId: 'gemini-api-key', authenticateBeforeSession: true }
+  const base = { cwd: '/workspace', mcpServers: [], reopenTimeoutMs: 30, ...auth }
+  await setupAcpSession(
+    INITIALIZED,
+    { ...base, sessionId: 'conv-1', resumePreference: 'load' },
+    request
+  )
+  await setupAcpSession(
+    INITIALIZED,
+    { ...base, sessionId: 'conv-1', resumePreference: 'resume' },
+    request
+  )
+  await setupAcpSession(INITIALIZED, base, request)
+  const reopen = { cwd: '/workspace', mcpServers: [], sessionId: 'conv-1' }
+  expect(sent).toEqual([
+    { method: 'authenticate', params: { methodId: 'gemini-api-key' }, timeoutMs: undefined },
+    { method: 'session/load', params: reopen, timeoutMs: 30 },
+    { method: 'authenticate', params: { methodId: 'gemini-api-key' }, timeoutMs: undefined },
+    { method: 'session/resume', params: reopen, timeoutMs: 30 },
+    { method: 'authenticate', params: { methodId: 'gemini-api-key' }, timeoutMs: undefined },
+    { method: 'session/new', params: { cwd: '/workspace', mcpServers: [] }, timeoutMs: undefined }
+  ])
+})

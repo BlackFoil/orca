@@ -32,8 +32,9 @@ export type AcpReopenFailure = {
 export type AcpReopenFailures = {
   read(key: string): AcpReopenFailure | undefined
   record(key: string, cause: AcpReopenFailureCause): void
-  /** A replacement was chosen; keep the cause and refresh the window until it commits. */
-  replaced(key: string): void
+  /** A replacement was chosen; keep the cause and refresh the window until it commits. `prior`
+   *  is the entry the start read, kept even if the window closed while the start reopened. */
+  replaced(key: string, prior?: AcpReopenFailure): void
   clear(key: string): void
 }
 
@@ -57,8 +58,8 @@ export function createAcpReopenFailures(
     record: (key, cause) => {
       failures.set(key, { cause, failedAt: now(), count: (read(key)?.count ?? 0) + 1 })
     },
-    replaced: (key) => {
-      const failure = read(key)
+    replaced: (key, prior) => {
+      const failure = read(key) ?? prior
       if (failure) {
         failures.set(key, { ...failure, failedAt: now(), count: failure.count + 1 })
       }
@@ -217,8 +218,10 @@ export function acpReopenRecovery(input: {
   }
   const timeoutMs = spec.reopenRecovery.resumeTimeoutMs
   const key = acpReopenFailureKey(input.sessionId, input.resumeKey)
+  const prior = failures.read(key)
+  // The entry the start read speaks for it even if its window closed before this start ended.
   const log = (action: AcpReopenRecoveryAction): void => {
-    const failure = failures.read(key)
+    const failure = failures.read(key) ?? prior
     input.logger?.warn(ACP_REOPEN_RECOVERY, {
       scope: 'acp-reopen-recovery',
       sessionId: input.sessionId,
@@ -229,14 +232,14 @@ export function acpReopenRecovery(input: {
     })
   }
   return {
-    prior: failures.read(key),
+    prior,
     timeoutMs,
     record: (cause) => {
       failures.record(key, cause)
       log('counted')
     },
     replaced: (action) => {
-      failures.replaced(key)
+      failures.replaced(key, prior)
       log(action)
     },
     cleared: () => failures.clear(key),

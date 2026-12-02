@@ -98,3 +98,19 @@ it('binds nothing at a stale fence and leaves the send queued (T2(e′))', async
   await fail(`stale-fence-start-${randomUUID()}`, fence + 1)
   expect(startFailureProvenanceOf(commits.at(-1))).toMatchObject({ fence: fence + 1 })
 })
+
+it("isolates the journal's write from a hook that throws (T2(i))", async () => {
+  const { journal, clientMessageId, fence } = await queuedSend()
+  let called = 0
+  await expect(
+    journal.settleStartFailure(
+      { startKey: `start-${randomUUID()}`, clientMessageId, fence, ...words },
+      () => {
+        called += 1
+        throw new Error('observer failed')
+      }
+    )
+  ).resolves.not.toThrow()
+  expect(called).toBe(1)
+  expect((await journal.reads.submission(clientMessageId))?.dispatchState).toBe('rejected')
+})

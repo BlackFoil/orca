@@ -1,5 +1,8 @@
 import type { OrcaRuntimeWithGetPtyRecordForPaneKey } from '../../mailbox/routing/terminal-pane-mail-routing'
-import { escalateChatWorkerError } from './chat-worker-error-escalation'
+import {
+  escalateChatWorkerError,
+  type ChatWorkerRestartFailure
+} from './chat-worker-error-escalation'
 import type {
   StructuredAgentSessionIdleDeath,
   StructuredAgentSessionRequestFailure
@@ -75,6 +78,21 @@ export function chatWorkerDeathEvidenceOwner(
     : null
 }
 
+/** What a failed chat request proves about its worker's run, read from the registered host. */
+export function chatWorkerRestartFailure(runtimeId: string): ChatWorkerRestartFailure {
+  return {
+    runtimeId,
+    settledRun: chatWorkerSettledRun,
+    runLiveness: chatWorkerRunLiveness,
+    idleNow: (sessionId) =>
+      chatWorkerSettledRun(sessionId) !== null &&
+      getStructuredAgentSessionHost()?.agentRunning(sessionId) === false,
+    cameUpThisProcess: (sessionId) =>
+      getStructuredAgentSessionHost()?.cameUpThisProcess(sessionId) === true,
+    deathEvidenceOwner: chatWorkerDeathEvidenceOwner
+  }
+}
+
 export abstract class RuntimeChatWorkerEvents extends RuntimeStructuredAgentHost {
   abstract onStructuredSessionStatusForMail(
     ...args: Parameters<OrcaRuntimeWithGetPtyRecordForPaneKey['onStructuredSessionStatusForMail']>
@@ -93,17 +111,11 @@ export abstract class RuntimeChatWorkerEvents extends RuntimeStructuredAgentHost
 
   /** A chat worker whose request settled failed tells the Run that dispatched it; a bot, its senders. */
   onStructuredRequestFailureForErrorMail(failure: StructuredAgentSessionRequestFailure): void {
-    void escalateChatWorkerError(failure, this.workerTurnStopReportDeps, {
-      runtimeId: this.getRuntimeId(),
-      settledRun: chatWorkerSettledRun,
-      runLiveness: chatWorkerRunLiveness,
-      idleNow: (sessionId) =>
-        chatWorkerSettledRun(sessionId) !== null &&
-        getStructuredAgentSessionHost()?.agentRunning(sessionId) === false,
-      cameUpThisProcess: (sessionId) =>
-        getStructuredAgentSessionHost()?.cameUpThisProcess(sessionId) === true,
-      deathEvidenceOwner: chatWorkerDeathEvidenceOwner
-    })
+    void escalateChatWorkerError(
+      failure,
+      this.workerTurnStopReportDeps,
+      chatWorkerRestartFailure(this.getRuntimeId())
+    )
     this.botSessions.requestFailed(failure)
   }
 

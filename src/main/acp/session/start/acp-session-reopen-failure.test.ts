@@ -13,10 +13,12 @@ import {
   AcpAgentExitedError,
   AcpRequestTimeoutError
 } from '../../transport/acp-errors'
-import type { AcpStructuredChildren } from '../children/acp-structured-child-lifecycle'
+import { AcpStructuredChildren } from '../children/acp-structured-child-lifecycle'
 import {
   REOPEN_RECOVERY_TTL_MS,
   acpCallerEnded,
+  acpReopenFailureKey,
+  acpReopenRecovery,
   acpReopenFailureCause,
   acpReplacementFailed,
   acpReplacementFailureIsCaller,
@@ -166,6 +168,63 @@ describe('the reopen failure store', () => {
     failures.clear('k')
     expect(failures.read('k')).toBeUndefined()
   })
+
+  it('keeps an entry for exactly its 15-minute window', () => {
+    let now = 0
+    const failures = createAcpReopenFailures(() => now)
+    failures.record('k', 'exited')
+    now = REOPEN_RECOVERY_TTL_MS - 1
+    expect(failures.read('k')).toMatchObject({ cause: 'exited', count: 1 })
+    now = REOPEN_RECOVERY_TTL_MS
+    expect(failures.read('k')).toBeUndefined()
+  })
+
+  it('logs a replacement with the entry its start read, even once the window closed (C1-F)', () => {
+    let now = 0
+    const failures = createAcpReopenFailures(() => now)
+    const logs: Record<string, unknown>[] = []
+    const breaker = (failures: ReturnType<typeof createAcpReopenFailures>) =>
+      acpReopenRecovery({
+        spec: ANTIGRAVITY_LAUNCH_SPEC,
+        connection: { kept: null },
+        failures,
+        sessionId: 'chat-1',
+        resumeKey: 'saved',
+        logger: { warn: (_message, fields) => logs.push(fields), error: () => {} }
+      })
+    failures.record(acpReopenFailureKey('chat-1', 'saved'), 'exited')
+    now = REOPEN_RECOVERY_TTL_MS - 1
+    const recovery = breaker(failures)
+    expect(recovery?.prior).toMatchObject({ cause: 'exited', count: 1 })
+    // The reopen ran across the window's end.
+    now = REOPEN_RECOVERY_TTL_MS + 1
+    recovery?.replaced('skip-reopen')
+    expect(logs).toEqual([
+      {
+        scope: 'acp-reopen-recovery',
+        sessionId: 'chat-1',
+        cause: 'exited',
+        count: 2,
+        action: 'skip-reopen'
+      }
+    ])
+    expect(failures.read(acpReopenFailureKey('chat-1', 'saved'))).toMatchObject({
+      cause: 'exited',
+      count: 2,
+      failedAt: REOPEN_RECOVERY_TTL_MS + 1
+    })
+  })
+})
+
+describe("the adapter's reopen failures", () => {
+  it('are forgotten when every child closes with the host', async () => {
+    // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: with no child open, closeAll reads no deps.
+    const children = new AcpStructuredChildren({ now: () => 1_000 } as never)
+    children.reopenFailures.record('chat-1\nsaved', 'exited')
+    expect(children.reopenFailures.read('chat-1\nsaved')).toMatchObject({ cause: 'exited' })
+    await children.closeAll([])
+    expect(children.reopenFailures.read('chat-1\nsaved')).toBeUndefined()
+  })
 })
 
 describe('the saved-session reopen mark (G3)', () => {
@@ -282,6 +341,39 @@ describe('the start seam for a breaker replacement', () => {
       expect(verdict.fact.kind).toBe('hostFault')
       expect(savedSessionReopenFailed(verdict)).toBe(false)
     }
+  })
+
+  it('ends a precomputed reuse verdict whose relay lost the outcome as hostFault, no marks (H3)', async () => {
+    for (const stamped of [true, false]) {
+      let reuse: unknown
+      try {
+        acpVerifyReplacementSession({ replacedBackend: false }, 'old', 'old', {
+          replaces: { reason: 'x' }
+        })
+      } catch (error) {
+        reuse = error
+      }
+      expect(reuse).toBeInstanceOf(AgentSessionStartFailure)
+      if (stamped && reuse instanceof Error) {
+        withLostProviderOutcome(reuse, { outcomeLost: true })
+      }
+      markAcpReplacementFailure(reuse)
+      withSavedSessionReopenFailure(reuse)
+      const verdict = verdictOf(await failingStart(reuse, { exited: true, outcomeLost: true }))
+      expect(verdict).not.toBe(reuse)
+      expect(verdict.retry).toBe('never')
+      expect(verdict.fact.kind).toBe('hostFault')
+      expect(savedSessionReopenFailed(verdict)).toBe(false)
+      expect(savedSessionReopenFailed(reuse)).toBe(false)
+    }
+  })
+
+  it("keeps a closed journal's end as its verdict and strips any mark (T6(c))", async () => {
+    const exited = withSavedSessionReopenFailure(new AcpAgentExitedError('agy exited'))
+    markAcpReplacementFailure(exited)
+    const verdict = verdictOf(await failingStart(exited, { exited: true }, { journalClosed: {} }))
+    expect(verdict.retry).toBe('safe')
+    expect(savedSessionReopenFailed(verdict)).toBe(false)
   })
 
   it("keeps Orca's own end as its verdict and strips any mark", async () => {

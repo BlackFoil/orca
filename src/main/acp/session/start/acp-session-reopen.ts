@@ -83,23 +83,31 @@ export async function reopenAcpSession<Opened>(
     return reopened(await reopenIn(listedIn ?? cwd))
   } catch (refused) {
     let error = refused
+    // Only a reopen's own refusal speaks for the saved session; a failed folder probe does not.
+    let probeFailed = false
     // The breaker reads its own refusal; a refusal that says nothing about the session keeps the
     // shared probe, whose start check turns an ended start into a plain failure.
     if (
       !recovery ||
       acpCallerEnded(refused, input) ||
-      acpFolderProbeApplies(refused, resume.sessionId, cwd, dialect)
+      acpFolderProbeApplies(refused, resume.sessionId, cwd, input)
     ) {
+      let movedTo: string | null = null
       try {
-        const movedTo = await retryAcpRequest(
+        movedTo = await retryAcpRequest(
           () => acpSessionOtherFolder(refused, resume.sessionId, cwd, input),
           retry
         )
-        if (movedTo) {
+      } catch (listFailed) {
+        error = listFailed
+        probeFailed = true
+      }
+      if (movedTo) {
+        try {
           return reopened(await reopenIn(movedTo))
+        } catch (followFailed) {
+          error = followFailed
         }
-      } catch (followFailed) {
-        error = followFailed
       }
     }
     if (error instanceof AcpConversationBackendChanged) {
@@ -107,15 +115,17 @@ export async function reopenAcpSession<Opened>(
       return { takeover: acpReplacement(resume.key, 'backend-changed', input.now()) }
     }
     const callerEnded = acpCallerEnded(refused, input) || acpCallerEnded(error, input)
-    const cause = callerEnded ? null : acpReopenFailureCause(error, input)
-    if (recovery && cause === 'outage' && prior?.cause === 'outage') {
+    const cause = callerEnded || probeFailed ? null : acpReopenFailureCause(error, input)
+    // A start whose agent already ended cannot open the replacement either.
+    const over = connection.closed || connection.exited || input.abandoned()
+    if (recovery && !over && cause === 'outage' && prior?.cause === 'outage') {
       return replace(recovery, 'replace-in-place')
     }
     withAcpStartupDiagnostic(error, connection, dialect)
     try {
       return {
         takeover: await acpReopenTakeover(error, resume, {
-          over: connection.closed || connection.exited || input.abandoned(),
+          over,
           now: input.now(),
           warn: input.warn,
           ...(input.catchUpOnRestoreFailure ? { catchUp: true } : {})
@@ -136,9 +146,12 @@ export function acpFolderProbeApplies(
   error: unknown,
   sessionId: string,
   cwd: string,
-  dialect: AcpDialect
+  input: { dialect: AcpDialect; connection: Pick<AcpStructuredConnection, 'exited' | 'closed'> }
 ): boolean {
+  const { dialect, connection } = input
   return (
+    !connection.exited &&
+    !connection.closed &&
     error instanceof AcpAgentError &&
     !isAcpAuthenticateFailure(error) &&
     dialect.sessionInOtherFolder?.(error, sessionId, cwd) === true

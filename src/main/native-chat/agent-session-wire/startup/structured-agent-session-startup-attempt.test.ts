@@ -18,11 +18,13 @@ function attempts(options: { ending?: boolean; ceilingMs?: number } = {}) {
   const cameUp: string[] = []
   const breaches: string[] = []
   const expiries: string[] = []
+  const settled: unknown[] = []
   let rootExit = () => {}
   const tracker = new StructuredAgentSessionStartupAttempts({
     now: () => now,
     limits: { ceilingMs: options.ceilingMs ?? 600_000 },
     expire: ({ sessionId }) => expiries.push(sessionId),
+    settled: (measured) => settled.push(measured),
     breach: ({ sessionId }) => breaches.push(sessionId),
     becameReady: (sessionId) => cameUp.push(sessionId),
     ending: () => options.ending === true
@@ -44,7 +46,16 @@ function attempts(options: { ending?: boolean; ceilingMs?: number } = {}) {
     now += ms
     vi.advanceTimersByTime(ms)
   }
-  return { tracker, ended, cameUp, breaches, expiries, advance, exit: () => rootExit() }
+  return {
+    tracker,
+    ended,
+    cameUp,
+    breaches,
+    expiries,
+    settled,
+    advance,
+    exit: () => rootExit()
+  }
 }
 
 describe('a start that came up in this process (T5)', () => {
@@ -54,6 +65,14 @@ describe('a start that came up in this process (T5)', () => {
     tracker.ready(SESSION, CHILD)
     expect(await ended).toBe('ready')
     expect(cameUp).toEqual([SESSION])
+  })
+
+  it('is noted even when no spawn was measured, so the start reports no timing', async () => {
+    const { tracker, ended, cameUp, settled } = attempts()
+    tracker.published(SESSION, 'attempt-1', { ...CHILD, phase: 'ready' })
+    expect(await ended).toBe('ready')
+    expect(cameUp).toEqual([SESSION])
+    expect(settled).toEqual([])
   })
 
   it('is not noted for a start that ended or was released', async () => {
