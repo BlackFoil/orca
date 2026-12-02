@@ -58,6 +58,8 @@ export type StructuredAgentSessionResumeOutcome =
       retry?: boolean
       failure?: SubmissionRejectionFact
       startKey?: string | null
+      /** The adapter proved the saved session failed to reopen; see the reopen evidence reader. */
+      reopenFailed?: true
     }
 
 const AGENT_START_CALLER_KEY = 'trusted-local:agent-start'

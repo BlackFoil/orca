@@ -27,7 +27,11 @@ import {
   refusedStructuredAgentSessionStart as failedStart,
   recordStructuredAgentSessionStartFailure
 } from './structured-agent-session-start-failure-row'
-import { structuredAgentSessionStartFailure } from './structured-agent-session-failure-text'
+import {
+  savedSessionReopenFailed,
+  structuredAgentSessionStartFailure
+} from './structured-agent-session-failure-text'
+import { structuredAgentSessionReopenEvidence } from './structured-agent-session-reopen-evidence'
 import { structuredAgentSessionFailureWordsContext } from '../operations/structured-agent-session-send-preparation'
 import { sameProviderChild } from '../host/structured-agent-session-provider-child'
 
@@ -197,7 +201,8 @@ async function recordStructuredAgentSessionFlightFailure(
         structuredAgentSessionFailureWordsContext(record)
       )
     },
-    key.startedFor ?? null
+    key.startedFor ?? null,
+    { reopenFailed: structuredAgentSessionReopenEvidence(settled) }
   )
 }
 
@@ -263,7 +268,8 @@ function structuredAgentSessionOpenFailure(
     ...failedStructuredAgentSessionStart(),
     startKey: child.generation,
     failure: failure.fact,
-    retry: failure.retry === 'safe'
+    retry: failure.retry === 'safe',
+    ...(savedSessionReopenFailed(failure) ? { reopenFailed: true as const } : {})
   }
 }
 

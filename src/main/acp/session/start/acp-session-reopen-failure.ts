@@ -28,8 +28,6 @@ import type { InitializeResponse } from '../../generated/acp-protocol.generated'
 import type { AcpStructuredConnection } from '../../process/acp-structured-connection'
 import type { AcpStructuredLaunch } from '../../launch/acp-structured-launch-resolution'
 import { providerRequestTimeoutOf } from '../../../provider-process/provider-request-timeout'
-import { retryAcpRequest } from '../../protocol/acp-request-retry'
-import { withAcpStartupDiagnostic } from './acp-startup-diagnostic'
 
 const ACP_RESOURCE_NOT_FOUND = -32002
 // Without a `cwd`, OpenCode 2.x lists every folder's sessions.
@@ -47,55 +45,9 @@ export function acpReplacement(key: string, reason: string, replacedAt: number) 
   return { replaces: { key, reason, replacedAt } }
 }
 
-export async function reopenAcpSession<Opened>(input: {
-  resume: NonNullable<AcpStructuredLaunch['resume']>
-  dialect: AcpDialect
-  cwd: string
-  initialized: InitializeResponse
-  connection: AcpStructuredConnection
-  assertStarting: () => void
-  abandoned: () => boolean
-  signal: AbortSignal
-  now: () => number
-  warn: Parameters<typeof acpReopenTakeover>[2]['warn']
-  reopenIn: (cwd: string) => Promise<Opened>
-  catchUpOnRestoreFailure?: boolean
-}): Promise<{ reopened: Opened } | { takeover: Awaited<ReturnType<typeof acpReopenTakeover>> }> {
-  const { resume, dialect, cwd, connection, assertStarting, signal, reopenIn } = input
-  const retry = { signal, assertCurrent: assertStarting }
-  // A failed listing says nothing about whether the session can reopen.
-  const listedIn = dialect.reopenMovesSession
-    ? await retryAcpRequest(() => acpListedSessionFolder(resume.sessionId, input), retry)
-    : null
-  try {
-    return { reopened: await reopenIn(listedIn ?? cwd) }
-  } catch (refused) {
-    let error = refused
-    try {
-      const movedTo = await retryAcpRequest(
-        () => acpSessionOtherFolder(refused, resume.sessionId, cwd, input),
-        retry
-      )
-      if (movedTo) {
-        return { reopened: await reopenIn(movedTo) }
-      }
-    } catch (followFailed) {
-      error = followFailed
-    }
-    if (error instanceof AcpConversationBackendChanged) {
-      assertStarting()
-      return { takeover: acpReplacement(resume.key, 'backend-changed', input.now()) }
-    }
-    withAcpStartupDiagnostic(error, connection, dialect)
-    return {
-      takeover: await acpReopenTakeover(error, resume, {
-        over: connection.closed || connection.exited || input.abandoned(),
-        now: input.now(),
-        warn: input.warn,
-        ...(input.catchUpOnRestoreFailure ? { catchUp: true } : {})
-      })
-    }
-  }
+/** The replacement reason; a catch-up replacement carries the chat's history to the new session. */
+export function acpRestoreFailedReason(catchUp: boolean): string {
+  return catchUp ? 'restore-failed-catch-up' : 'restore-failed'
 }
 
 export async function acpReopenTakeover(
@@ -130,11 +82,7 @@ export async function acpReopenTakeover(
     return { supersedesKey: resume.key }
   }
   start.warn({ scope: 'acp-restore-failed', error })
-  return acpReplacement(
-    resume.key,
-    start.catchUp ? 'restore-failed-catch-up' : 'restore-failed',
-    start.now
-  )
+  return acpReplacement(resume.key, acpRestoreFailedReason(start.catchUp === true), start.now)
 }
 
 /** The folder the agent now keeps a session in that it refused to reopen from `cwd`; null when it

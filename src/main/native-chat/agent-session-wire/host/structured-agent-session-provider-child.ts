@@ -40,7 +40,7 @@ export function markProviderChildStarted(
   session: ChildBearer,
   identity: StructuredAgentSessionProviderChildIdentity
 ): boolean {
-  const child = matchingChild(session, identity)
+  const child = matchingProviderChild(session, identity)
   if (child) {
     child.phase = 'ready'
     session.workChanged?.()
@@ -98,7 +98,7 @@ export function recordProviderChildEnd(
     endedAt?: AgentJournalCursor
   }
 ): boolean {
-  const child = matchingChild(session, ended)
+  const child = matchingProviderChild(session, ended)
   if (!child) {
     return false
   }
@@ -127,7 +127,8 @@ export function sameProviderChild(
   return a.generation === b.generation && a.fence === b.fence
 }
 
-function matchingChild(
+/** The session's child when it is this identity; no side effect. */
+export function matchingProviderChild(
   session: ChildBearer,
   identity: StructuredAgentSessionProviderChildIdentity
 ): StructuredAgentSessionProviderChild | null {

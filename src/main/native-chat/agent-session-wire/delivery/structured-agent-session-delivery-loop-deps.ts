@@ -24,6 +24,11 @@ import type {
 
 export type StructuredAgentSessionDeliveryLoopDeps = {
   startFlights?: Pick<StructuredAgentSessionStartFlights, 'get'>
+  /** The adapter proved this failed start's saved session failed to reopen. */
+  reopenFailedStart?: (
+    sessionId: string,
+    child: { generation: string | null; fence: number }
+  ) => boolean
   activityChanged?: (sessionId: string) => void
   deliveryOrder: StructuredAgentSessionDeliveryOrder
   sessions: ReadonlyMap<string, StructuredAgentSessionHostSession>

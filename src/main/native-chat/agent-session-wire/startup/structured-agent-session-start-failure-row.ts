@@ -8,19 +8,43 @@ import { agentJournalItemKey } from '../../../../shared/agent-session/journal/ag
 import type { AgentJournalSubmission } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 import { structuredAgentSessionStartFailureRowIdentity } from '../../../../shared/agent-session/failures/structured-agent-session-start-failure-row-key'
 import { journalStartFailureRow } from '../../agent-session-journal/writing/journal-start-failure-settlement'
-import type { StructuredAgentSessionHostSession } from '../host/structured-agent-session-host-types'
+import type {
+  StructuredAgentSessionEndedChild,
+  StructuredAgentSessionHostSession,
+  StructuredAgentSessionProviderChildIdentity
+} from '../host/structured-agent-session-host-types'
+import type { AgentSessionStartFailure } from './structured-agent-session-start-failure'
+import { structuredAgentSessionVerdictReopenEvidence } from './structured-agent-session-reopen-evidence'
 import type { StructuredAgentSessionResumeOutcome } from './structured-agent-session-agent-start'
 import type { AgentSessionRecord } from '../../../../shared/agent-session/lifecycle/agent-session-record'
 import { agentSessionFailureFact } from '../../../../shared/agent-session/failures/agent-session-failure'
 import type { AgentJournalCursor } from '../../../../shared/agent-session/journal/agent-session-journal-identity'
-import { failedProviderChildStart } from '../host/structured-agent-session-provider-child'
+import {
+  failedProviderChildStart,
+  sameProviderChild
+} from '../host/structured-agent-session-provider-child'
 import { structuredAgentSessionEndedChildFailure } from '../termination/structured-agent-session-ended-child-failure'
+import {
+  noteStartFailureProvenance,
+  type StructuredAgentSessionStartTeardown
+} from '../observations/structured-agent-session-start-failure-provenance'
+
+/** What a failed start proved about its saved session, carried to the send it rejects. */
+export type StructuredAgentSessionStartFailureEvidence = {
+  reopenFailed: boolean
+  teardown?: Promise<StructuredAgentSessionStartTeardown>
+}
 
 /** A failed start applies only to the queued message that requested it. */
 export async function startThatFailedWhileQueued(
   session: StructuredAgentSessionHostSession,
-  oldest: AgentJournalSubmission
-): Promise<{ startKey: string | null; cause: StructuredAgentSessionStartFailureCause } | null> {
+  oldest: AgentJournalSubmission,
+  reopenFailed: (ended: { generation: string | null; fence: number }) => boolean
+): Promise<{
+  startKey: string | null
+  cause: StructuredAgentSessionStartFailureCause
+  reopenFailed?: boolean
+} | null> {
   const ended = failedProviderChildStart(session)
   if (
     !ended ||
@@ -34,7 +58,7 @@ export async function startThatFailedWhileQueued(
     return null
   }
   const cause = structuredAgentSessionEndedChildFailure(ended)
-  return cause ? { startKey: ended.generation, cause } : null
+  return cause ? { startKey: ended.generation, cause, reopenFailed: reopenFailed(ended) } : null
 }
 
 export function refusedStructuredAgentSessionStart(
@@ -89,19 +113,27 @@ export async function recordStructuredAgentSessionStartFailure(
     fence: number
   },
   failure: StructuredAgentSessionStartFailure,
-  clientMessageId: string | null
+  clientMessageId: string | null,
+  evidence?: StructuredAgentSessionStartFailureEvidence
 ): Promise<void> {
   const startKey = failure.startKey ?? clientMessageId
   if (startKey === null) {
     return
   }
-  await session.journal.settleStartFailure({
-    startKey,
-    clientMessageId,
-    fence: session.fence,
-    reason: failure.reason,
-    rejection: failure.rejection
-  })
+  const fence = session.fence
+  const teardown = evidence?.teardown
+  await session.journal.settleStartFailure(
+    { startKey, clientMessageId, fence, reason: failure.reason, rejection: failure.rejection },
+    clientMessageId !== null && evidence?.reopenFailed
+      ? (commit) =>
+          noteStartFailureProvenance(commit, {
+            startKey,
+            clientMessageId,
+            fence,
+            ...(teardown ? { teardown } : {})
+          })
+      : undefined
+  )
 }
 
 export async function acceptedNoLaterThan(
@@ -113,6 +145,62 @@ export async function acceptedNoLaterThan(
     current.epoch === cursor.epoch &&
     submission.acceptedSequence !== undefined &&
     submission.acceptedSequence <= cursor.sequence
+}
+
+/** The awaited child went before its send was handed over; null when the user or Orca ended it,
+ *  so the send is derived again. Only the awaited child's own end, with no newer child indexed,
+ *  speaks for this send's reopen evidence. */
+export function startThatEndedBeforeHandover(
+  session: Pick<StructuredAgentSessionHostSession, 'child' | 'lastEndedChild'>,
+  awaited: StructuredAgentSessionProviderChildIdentity,
+  reopenFailed: (ended: StructuredAgentSessionProviderChildIdentity) => boolean
+): {
+  startKey: string | null
+  cause: StructuredAgentSessionStartFailureCause
+  reopenFailed: boolean
+} | null {
+  const ended = session.lastEndedChild
+  const endedFailure = ended ? structuredAgentSessionEndedChildFailure(ended) : undefined
+  if (endedFailure === null) {
+    return null
+  }
+  return {
+    startKey: awaited.generation,
+    // Gone with no end observed: nothing says the provider stopped.
+    cause: endedFailure ?? { failure: agentSessionFailureFact('startFailed') },
+    reopenFailed:
+      !session.child &&
+      !!ended &&
+      !!endedFailure &&
+      sameProviderChild(ended, awaited) &&
+      reopenFailed(awaited)
+  }
+}
+
+/** A direct attach's failed open records its row; a send it rejects may wait on its teardown. A
+ *  start whose own exit settled first keeps that exit's wording; only a request deadline, the more
+ *  specific explanation, outranks it. The verdict alone decides retry. */
+export async function recordStructuredAgentSessionOpenFailure(
+  session: Pick<StructuredAgentSessionHostSession, 'journal'>,
+  input: {
+    failed: StructuredAgentSessionProviderChildIdentity
+    verdict: AgentSessionStartFailure
+    /** The start's own exit, when it settled first. */
+    exited: StructuredAgentSessionEndedChild | undefined
+    wording: AgentSessionFailureWordsContext
+    teardown: Promise<StructuredAgentSessionStartTeardown>
+  }
+): Promise<void> {
+  const { failed, verdict } = input
+  const failure = verdict.fact
+  const cause =
+    input.exited && !failure.requestTimeout ? { exit: input.exited.failure } : { failure }
+  await recordStructuredAgentSessionStartFailure(
+    { journal: session.journal, fence: failed.fence },
+    { startKey: failed.generation, ...structuredAgentSessionStartFailure(cause, input.wording) },
+    (await oldestQueuedSubmission(session))?.clientMessageId ?? null,
+    { reopenFailed: structuredAgentSessionVerdictReopenEvidence(verdict), teardown: input.teardown }
+  )
 }
 
 export async function oldestQueuedSubmission(
@@ -130,7 +218,8 @@ export async function recordStructuredAgentSessionDeliveryFailure(
   await recordStructuredAgentSessionStartFailure(
     session,
     { startKey: failure.startKey, ...structuredAgentSessionStartFailure(failure.cause, context) },
-    clientMessageId
+    clientMessageId,
+    { reopenFailed: failure.reopenFailed === true }
   )
 }
 

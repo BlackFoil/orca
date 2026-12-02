@@ -5,6 +5,10 @@ import type { JournalRequestOutcome } from '../../agent-session-journal/journal-
 import type { StructuredAgentSessionHostSession } from '../host/structured-agent-session-host-types'
 import type { StructuredAgentSessionAdapter } from '../providers/structured-agent-session-adapter'
 import type { AgentSessionFailureWordsContext } from '../../../../shared/agent-session/failures/agent-session-failure-words'
+import {
+  startFailureProvenanceOf,
+  type StructuredAgentSessionStartFailureProvenance
+} from './structured-agent-session-start-failure-provenance'
 
 export type StructuredAgentSessionRequestFailure = {
   sessionId: string
@@ -15,6 +19,8 @@ export type StructuredAgentSessionRequestFailure = {
   capturePendingOutput?: () => (() => boolean) | undefined
   death?: NonNullable<StructuredAgentSessionHostSession['lastEndedChild']> &
     AgentSessionFailureWordsContext
+  /** A refused send that the committed start failure itself rejected, with what it proved. */
+  startFailure?: StructuredAgentSessionStartFailureProvenance
   /** Undefined when the exit fact already supplies the report. Null when the request is stale. */
   read: () => Promise<AgentJournalSnapshot | null | undefined>
 }
@@ -85,6 +91,7 @@ export class StructuredAgentSessionRequestFailures {
       return
     }
     const ended = this.deps.sessions.get(sessionId)?.lastEndedChild
+    const provenance = startFailureProvenanceOf(commit)
     for (const event of commit.requestEvents ?? []) {
       if (event.epoch !== journal.physicalCursor().epoch) {
         continue
@@ -93,7 +100,7 @@ export class StructuredAgentSessionRequestFailures {
         source.counted.clear()
       }
       for (const outcome of event.outcomes) {
-        this.forward(sessionId, source, outcome, ended)
+        this.forward(sessionId, source, outcome, ended, false, provenance)
       }
     }
   }
@@ -185,7 +192,8 @@ export class StructuredAgentSessionRequestFailures {
     source: Source,
     candidate: JournalRequestOutcome,
     ended: Source['ended'],
-    recoveredExit = false
+    recoveredExit = false,
+    provenance?: StructuredAgentSessionStartFailureProvenance
   ): void {
     let request = candidate
     const unexpected = (value: JournalRequestOutcome) =>
@@ -230,6 +238,9 @@ export class StructuredAgentSessionRequestFailures {
       id: request.id,
       outcome,
       death,
+      ...(provenance && request.kind === 'refused-send' && request.id === provenance.requestId
+        ? { startFailure: provenance }
+        : {}),
       capturePendingOutput: () =>
         clientMessageId && generation
           ? this.deps.capturePendingOutput?.({

@@ -1,4 +1,5 @@
 // Open conversations with queued sends always need delivery; opening also wakes leftover recovery.
+import type { StructuredAgentSessionReopenFailedStarts } from '../startup/structured-agent-session-reopen-evidence'
 
 import { isQueuedAgentJournalSubmission } from '../../../../shared/agent-session/requests/agent-session-queued-submission'
 import { hostStructuredAgentSessionCurrentWork } from '../observations/structured-agent-session-host-current-work'
@@ -75,6 +76,7 @@ export function createStructuredAgentSessionConversationDelivery(input: {
     deliveryOrder: StructuredAgentSessionDeliveryOrder
     startFlights?: StructuredAgentSessionDeliveryLoopDeps['startFlights']
     reconcileLeases?: (sessionId?: string) => Promise<unknown>
+    reopenFailedStarts?: Pick<StructuredAgentSessionReopenFailedStarts, 'has'>
   }
   sessions: Map<string, StructuredAgentSessionHostSession>
   serialize: <T>(sessionId: string, task: () => Promise<T>) => Promise<T>
@@ -157,6 +159,8 @@ export function createStructuredAgentSessionConversationDelivery(input: {
     ...(toolsRefreshDue ? { launchToolsRefreshDue: toolsRefreshDue } : {}),
     readiness: input.readiness,
     startFlights,
+    reopenFailedStart: (sessionId, child) =>
+      runtimeState.reopenFailedStarts?.has(sessionId, child) === true,
     deliveryOrder,
     conversationFence: (id) => structuredAgentSessionConversationFence(deps.store, id),
     closeWhatTheUserClosed: (sessionId) => closeWhatTheUserClosed(deps, sessions, sessionId),

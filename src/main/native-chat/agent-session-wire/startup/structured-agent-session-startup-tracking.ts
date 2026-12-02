@@ -39,6 +39,8 @@ export type StructuredAgentSessionTrackedStartup = {
   /** When the adapter first saw this acquisition's own root exit; it shortens the deadline. */
   rootExitAt: number | null
   rootExit: PromiseWithResolvers<void>
+  /** The adapter recorded how the acquisition ended; only the ceiling still bounds the start. */
+  exitAnswered?: true
   stopListening?: () => void
   /** Set before readiness settles when the start's owner or the contract guard failed it. */
   failure?: AgentSessionStartFailure
@@ -70,8 +72,30 @@ export function startupDue(
 ): number {
   return Math.min(
     tracked.registeredAt + ceilingMs,
-    (tracked.rootExitAt ?? Infinity) + STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS
+    (tracked.exitAnswered ? Infinity : (tracked.rootExitAt ?? Infinity)) +
+      STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS
   )
+}
+
+/** The grace after the acquisition's root exit passed and the adapter recorded no ending: its
+ *  contract broke. A recorded ending answers the grace, so only the ceiling still bounds the start. */
+export function startupExitUnanswered(
+  tracked: StructuredAgentSessionTrackedStartup,
+  now: number,
+  recordedEnding: () => boolean
+): boolean {
+  if (
+    tracked.rootExitAt === null ||
+    tracked.exitAnswered ||
+    now - tracked.rootExitAt < STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS
+  ) {
+    return false
+  }
+  if (!recordedEnding()) {
+    return true
+  }
+  tracked.exitAnswered = true
+  return false
 }
 
 /** A broken adapter contract fails its start for good, worded as the agent failing to start. */

@@ -21,15 +21,12 @@ import { StructuredAgentSessionAcquireAborts } from '../startup/structured-agent
 import { StructuredAgentSessionStartFlights } from '../startup/structured-agent-session-start-flight'
 import { StructuredAgentSessionLeaseRenewer } from './structured-agent-session-lease-renewer'
 import { resolveStructuredSessionRecovery } from '../recovery/structured-agent-session-recovery-resolution'
-import { recordAgentSessionStartup } from '../../../observability/agent-session-instrumentation'
-import { StructuredAgentSessionStartupAttempts } from '../startup/structured-agent-session-startup-attempt'
+import type { StructuredAgentSessionStartupAttempts } from '../startup/structured-agent-session-startup-attempt'
+import { createHostStartupAttempts } from '../startup/structured-agent-session-host-startup-attempts'
+import { StructuredAgentSessionReopenFailedStarts } from '../startup/structured-agent-session-reopen-evidence'
 
 import type { StructuredAgentSessionExpiredStartup } from '../startup/structured-agent-session-startup-tracking'
 import type { StructuredAgentSessionClientDelivery } from '../publication/subscribers/structured-agent-session-client-delivery'
-import {
-  StructuredAgentSessionStartupContractError,
-  StructuredAgentSessionStartupExpiredError
-} from '../startup/structured-agent-session-startup-attempt-contract'
 
 export class StructuredAgentSessionHostRuntimeState {
   private readonly eventSinks = new Map<string, DeferredStructuredAgentSessionEventSink>()
@@ -38,6 +35,9 @@ export class StructuredAgentSessionHostRuntimeState {
   readonly startFlights: StructuredAgentSessionStartFlights
   readonly reconcileLeases: ReturnType<typeof createRestartReconciler>
   readonly startupAttempts: StructuredAgentSessionStartupAttempts
+  /** Chats whose agent came up in this process; cleared only with the host. */
+  readonly cameUp = new Set<string>()
+  readonly reopenFailedStarts = new StructuredAgentSessionReopenFailedStarts()
   private readonly leaseRenewer: StructuredAgentSessionLeaseRenewer
 
   constructor(
@@ -55,25 +55,11 @@ export class StructuredAgentSessionHostRuntimeState {
   ) {
     this.acquireAborts = new StructuredAgentSessionAcquireAborts((id) => this.refreshActivity(id))
     this.startFlights = new StructuredAgentSessionStartFlights((id) => this.refreshActivity(id))
-    this.startupAttempts = new StructuredAgentSessionStartupAttempts({
-      ...(deps.startupLimits ? { limits: deps.startupLimits } : {}),
-      settled: recordAgentSessionStartup,
-      expire: (expired) => {
-        this.acquireAborts.abort(expired.sessionId, new StructuredAgentSessionStartupExpiredError())
-        if (expired.child !== null) {
-          onStartupExpired?.(expired)
-        }
-      },
-      // The exited child still ends through its own exit; only the start's waits are cancelled.
-      breach: ({ sessionId, attemptId, agent }) => {
-        deps.logger.warn('an agent adapter gave no startup outcome after its process exited', {
-          scope: 'startup-contract',
-          sessionId,
-          attemptId,
-          agent
-        })
-        this.acquireAborts.abort(sessionId, new StructuredAgentSessionStartupContractError(agent))
-      }
+    this.startupAttempts = createHostStartupAttempts({
+      deps,
+      acquireAborts: this.acquireAborts,
+      cameUp: this.cameUp,
+      onStartupExpired
     })
     this.leaseRenewer = new StructuredAgentSessionLeaseRenewer({
       store: deps.store,

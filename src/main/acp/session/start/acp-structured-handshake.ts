@@ -1,4 +1,3 @@
-import { withStructuredHistoryInvocation } from '../../../native-chat/agent-session-wire/acquisition/structured-agent-session-history-invocation'
 import { retryAcpRequest } from '../../protocol/acp-request-retry'
 import { observeAcpForkSupport } from '../../capabilities/acp-fork-support'
 // An ACP child's handshake, run after the host has published it: initialize, reopen the chat's
@@ -16,11 +15,17 @@ import {
   acpIsBackendReplacementReason,
   acpReplacement,
   acpVerifyReplacementSession,
-  reopenAcpSession,
   type acpReopenTakeover
 } from './acp-session-reopen-failure'
+import { reopenAcpSession } from './acp-session-reopen'
 import { acpStartWarningRows } from './acp-start-warning-rows'
-import { catchUpAcpHistory } from '../../history/acp-history-catch-up'
+import {
+  acpReopenRecovery,
+  tagAcpReplacementFailure,
+  type AcpReopenFailures,
+  type AcpReopenRecovery
+} from './acp-reopen-recovery'
+import { catchUpAcpReopenedHistory } from './acp-handshake-history-catch-up'
 import type { AcpLoadHistoryFrame } from '../../history/acp-history-replay'
 import { acpAgentName } from '../acp-structured-agent-definitions'
 import { probeAcpChildStops } from '../../turns/acp-structured-child-stop'
@@ -63,6 +68,8 @@ type AcpHandshakeInput = {
   onSettled: AcpStructuredTurnsDeps['settle']
   onSessionLost: AcpStructuredTurnsDeps['sessionLost']
   poisoned?: { has: (id: string) => boolean; clear: (id: string) => void }
+  /** This chat's saved sessions whose last reopen failed; the breaker reads and records them. */
+  reopenFailures?: AcpReopenFailures
   onCancelTimeout?: AcpStructuredTurnsDeps['onCancelTimeout']
 }
 
@@ -112,6 +119,8 @@ export async function initializeAcpStructuredSession(
   let liveLane: AcpStructuredLane | null = null
   let takeover: Awaited<ReturnType<typeof acpReopenTakeover>> | null = null
   let replayed: AcpLoadHistoryFrame[] | null = null
+  // Set only when the breaker chose the replacement this start opens.
+  let recovered: AcpReopenRecovery | null = null
   const acceptSession = (accepted: NonNullable<typeof started>): void => {
     assertStarting()
     if (accepted.kind === 'new') {
@@ -136,6 +145,14 @@ export async function initializeAcpStructuredSession(
   } else if (resume && !connection.kept && backend?.movedBeforeResume?.(resume.cursor, launch)) {
     takeover = acpReplacement(resume.key, 'backend-changed', now())
   } else if (resume) {
+    const recovery = acpReopenRecovery({
+      spec,
+      connection,
+      failures: input.reopenFailures,
+      sessionId,
+      resumeKey: resume.key,
+      logger: deps.logger
+    })
     const reopenIn = (cwd: string) =>
       retryAcpRequest(
         async () => {
@@ -150,7 +167,8 @@ export async function initializeAcpStructuredSession(
                 mcpServers: launch.mcpServers ?? [],
                 sessionId: resume.sessionId,
                 ...acpSessionStartMeta(spec, meta),
-                ...setup
+                ...setup,
+                ...(recovery ? { reopenTimeoutMs: recovery.timeoutMs } : {})
               },
               acceptSession
             )
@@ -168,18 +186,21 @@ export async function initializeAcpStructuredSession(
       cwd,
       initialized,
       connection,
+      child,
       assertStarting,
       abandoned: input.abandoned,
       signal: input.signal,
       now,
       warn: (fields) => deps.logger?.warn(ACP_REOPEN_FAILED, { ...fields, sessionId }),
       reopenIn,
-      catchUpOnRestoreFailure: Boolean(backend)
+      catchUpOnRestoreFailure: Boolean(backend),
+      recovery
     })
     if ('reopened' in outcome) {
       ;({ opened: started, frames: replayed, lane: liveLane } = outcome.reopened)
     } else {
       takeover = outcome.takeover
+      recovered = outcome.recovered ? recovery : null
     }
   }
   if (!started || !liveLane) {
@@ -195,7 +216,9 @@ export async function initializeAcpStructuredSession(
         },
         acceptSession
       )
-    )
+    ).catch((failed: unknown) => {
+      throw tagAcpReplacementFailure(failed, recovered, { ...input, dialect: spec.dialect })
+    })
     assertStarting()
   }
   if (!liveLane) {
@@ -206,33 +229,7 @@ export async function initializeAcpStructuredSession(
   if (backend && resume?.lossKeys.some(({ reason }) => acpIsBackendReplacementReason(reason))) {
     options.replacedBackend = true
   }
-  // Only a load that reopened the chat's own conversation catches up, and only from what that
-  // conversation replayed; a replacement session has no history of the chat's to add.
-  if (
-    replayed &&
-    spec.historyCatchUp &&
-    !takeover &&
-    started.kind !== 'new' &&
-    started.sessionId === resume?.sessionId &&
-    acquire.events
-  ) {
-    const sink = acquire.events
-    await withStructuredHistoryInvocation(child, input.signal, (signal) =>
-      catchUpAcpHistory({
-        signal,
-        frames: replayed,
-        identity: spec.historyCatchUp!,
-        sink,
-        sessionId,
-        agent: spec.agent,
-        providerSessionId: started.sessionId,
-        dialect: spec.dialect,
-        assertCurrent: assertStarting,
-        ...(deps.logger ? { logger: deps.logger } : {})
-      })
-    )
-    assertStarting()
-  }
+  await catchUpAcpReopenedHistory(input, { replayed, started, takeover, assertStarting })
   const childStops = await probeAcpChildStops(connection, spec.dialect, initialized)
   assertStarting()
   liveLane.apply(liveLane.translator.contextModels(started.response.models, now()))

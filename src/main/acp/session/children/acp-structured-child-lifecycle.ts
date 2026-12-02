@@ -27,6 +27,7 @@ import { AcpAgentExitedError } from '../../transport/acp-errors'
 import { AgentSessionStartEndings } from '../../../native-chat/agent-session-wire/startup/structured-agent-session-start-failure'
 import { acpRefusedStart, acpStartFailure } from '../start/acp-startup-outcome'
 import { acpPoisonedSessionRow } from '../start/acp-session-reopen-failure'
+import { createAcpReopenFailures } from '../start/acp-reopen-recovery'
 
 /** An agent that never ran names its missing CLI or folder; any other end while starting is its exit. */
 function acpStartupEndFailure(session: AcpStructuredChild): SubmissionRejectionFact {
@@ -53,6 +54,8 @@ export class AcpStructuredChildren {
   // Resumed provider sessions that failed with a poisoned model key are replaced on next start.
   private readonly poisonedProviderSessions = new BoundedMap<string, true>({ maxEntries: 2_048 })
   private readonly staleModelRetried = new BoundedMap<string, true>({ maxEntries: 2_048 })
+  /** Saved sessions whose last reopen failed in a way a resend repeats. */
+  readonly reopenFailures = createAcpReopenFailures(() => this.now())
   constructor(private readonly deps: AcpStructuredSessionAdapterDeps) {}
 
   claimStaleModelRecycle = (sessionId: string, clientMessageId: string): boolean => {
@@ -176,6 +179,7 @@ export class AcpStructuredChildren {
   async closeAll(tasks: (Promise<boolean | void> | undefined)[]): Promise<void> {
     this.poisonedProviderSessions.clear()
     this.staleModelRetried.clear()
+    this.reopenFailures.clearAll()
     const ids = new Set([...this.sessions.keys(), ...this.starts.failedSessionIds()])
     // The host aborts in-progress starts before this teardown.
     const results = await Promise.allSettled([

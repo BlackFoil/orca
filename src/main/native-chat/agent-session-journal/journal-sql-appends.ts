@@ -139,8 +139,24 @@ export abstract class SqlJournalAppends {
     return this.answerOf(this.write({ kind: 'unheld-turns-settle', input }))
   }
 
-  settleStartFailure(input: JournalStartFailureSettlementInput): Promise<void> {
-    return this.answerOf(this.write({ kind: 'start-failure-settle', input }))
+  /** `committed` sees the acknowledged commit; it never fails a write that committed. */
+  settleStartFailure(
+    input: JournalStartFailureSettlementInput,
+    committed?: (commit: JournalWriterCommit) => void
+  ): Promise<void> {
+    return this.answerOf(
+      this.write(
+        { kind: 'start-failure-settle', input },
+        committed &&
+          (() => ({
+            settle: (commit) => {
+              if (commit) {
+                observeCommit(committed, commit)
+              }
+            }
+          }))
+      )
+    )
   }
 
   mutatePrompt(
@@ -264,4 +280,15 @@ function receipted(
   receipt: JournalOperationReceipt | undefined
 ): JournalSqlStorePrepare | undefined {
   return receipt && (() => ({ receipt }))
+}
+
+function observeCommit(
+  committed: (commit: JournalWriterCommit) => void,
+  commit: JournalWriterCommit
+): void {
+  try {
+    committed(commit)
+  } catch {
+    // Observation is optional; the write already committed.
+  }
 }

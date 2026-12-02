@@ -4,6 +4,10 @@ import {
   isOrcaSessionId
 } from '../../../../../shared/agent-session/identity/orca-session-address'
 import type { StructuredAgentSessionRequestFailure } from '../../../../native-chat/agent-session-wire/observations/structured-agent-session-request-failures'
+import type {
+  StructuredAgentSessionStartFailureProvenance,
+  StructuredAgentSessionStartTeardown
+} from '../../../../native-chat/agent-session-wire/observations/structured-agent-session-start-failure-provenance'
 import { AgentSessionJournalError } from '../../../../native-chat/agent-session-journal/writing/journal-write-guards'
 import { resolveStructuredWorkerIdentityForSession } from '../../terminal-authority/structured-sessions/structured-worker-authority'
 import { canonicalOrcaSessionId } from '../../addressing/session-lineage/canonical-orca-session-id'
@@ -104,6 +108,46 @@ export type ChatWorkerRestartFailure = {
   runLiveness: ChatWorkerRunLiveness
   /** Read again with no await before settling: an agent started meanwhile keeps its Dispatch. */
   idleNow: (sessionId: string) => boolean
+  /** The chat's agent came up in this process: it was not started by an earlier Orca. */
+  cameUpThisProcess?: (sessionId: string) => boolean
+  /** The lease's claim and the fence of the owner its death evidence names; null with no lease. */
+  deathEvidenceOwner?: (
+    sessionId: string
+  ) => { claimStatus: string; ownerFence: number | undefined } | null
+}
+
+/** A failed start's teardown proves its run's end well within this, or the worker rests. */
+export const START_TEARDOWN_WAIT_MS = 30_000
+
+async function boundedTeardown<T>(work: Promise<T>, ms: number): Promise<T | 'timeout'> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), ms)
+    timer.unref?.()
+  })
+  try {
+    return await Promise.race([work, timeout])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** The failed start's run, once its own teardown released exactly its owner; null otherwise. */
+async function runAfterStartTeardown(
+  restart: ChatWorkerRestartFailure,
+  sessionId: string,
+  provenance: StructuredAgentSessionStartFailureProvenance & {
+    teardown: Promise<StructuredAgentSessionStartTeardown>
+  }
+): Promise<number | null> {
+  const outcome = await boundedTeardown(provenance.teardown, START_TEARDOWN_WAIT_MS)
+  const owner = restart.deathEvidenceOwner?.(sessionId)
+  return outcome !== 'timeout' &&
+    outcome.stopped &&
+    owner?.claimStatus === 'released' &&
+    owner.ownerFence === provenance.fence
+    ? restart.settledRun(sessionId)
+    : null
 }
 
 /** A stall reminder is no new cutoff: mail since the escalation it followed up is still new work. */
@@ -129,7 +173,11 @@ export async function escalateChatWorkerError(
   restart?: ChatWorkerRestartFailure
 ): Promise<void> {
   // Before any await: a refusal while the lease was unreconciled or conflicted proves nothing.
-  const failedRun = restart?.settledRun(request.sessionId) ?? null
+  // A start's own failed reopen speaks for its run only once its teardown adjudicated that run.
+  const cameUp = restart?.cameUpThisProcess?.(request.sessionId) ?? false
+  const provenance = request.kind === 'refused-send' ? request.startFailure : undefined
+  const reopening = provenance?.reopenFailed === true
+  let failedRun = provenance?.teardown ? null : (restart?.settledRun(request.sessionId) ?? null)
   try {
     const db = deps.getDb()
     const targets = db ? chatWorkerDispatches(request.sessionId, db) : []
@@ -140,6 +188,23 @@ export async function escalateChatWorkerError(
     const seen = new Map(
       targets.map(({ dispatch }) => [dispatch.id, readWorkerPresence(db, dispatch.id)?.generation])
     )
+    // A worker an earlier Orca started, whose agent never came up in this one.
+    const startedEarlier = (dispatchId: string): boolean => {
+      const worker = db.getWorkerDispatch(dispatchId)
+      return worker !== undefined && worker.runtime_epoch !== restart?.runtimeId && !cameUp
+    }
+    const teardown = provenance?.teardown
+    if (
+      restart &&
+      teardown &&
+      reopening &&
+      targets.every(({ dispatch }) => startedEarlier(dispatch.id))
+    ) {
+      failedRun = await runAfterStartTeardown(restart, request.sessionId, {
+        ...provenance,
+        teardown
+      })
+    }
     const error = await readChatRequestError(request).catch((error: unknown) => {
       if (error instanceof AgentSessionJournalError && error.code === 'journal_closed') {
         return null
@@ -164,13 +229,9 @@ export async function escalateChatWorkerError(
     // mail would only fail the same restart again, so the Dispatch fails once and its Task can start
     // again. Unknown liveness is no proof, and a worker of this Orca, or a chat assigned a Task directly
     // (it has no worker row to say who started it), reports a rest as before.
-    const startedEarlier = (dispatchId: string): boolean => {
-      const worker = db.getWorkerDispatch(dispatchId)
-      return worker !== undefined && worker.runtime_epoch !== restart?.runtimeId
-    }
     const ended =
       restart &&
-      kind === 'restartFailed' &&
+      (kind === 'restartFailed' || reopening) &&
       failedRun !== null &&
       targets.every(({ dispatch }) => startedEarlier(dispatch.id))
         ? (await restart.runLiveness(request.sessionId).catch(() => 'unverifiable')) === 'exited'

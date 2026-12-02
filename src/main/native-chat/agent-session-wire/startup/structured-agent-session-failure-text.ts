@@ -103,6 +103,31 @@ export function providerExitObserved(error: unknown): boolean {
   )
 }
 
+// Identity marks: a copy (structured clone, relay, a rebuilt message) is not the adapter's proof.
+const savedSessionReopenFailures = new WeakSet<Error>()
+
+/** Marks a start that failed reopening the chat's saved session in a way a resend repeats. */
+export function withSavedSessionReopenFailure<T>(error: T): T {
+  if (error instanceof Error) {
+    savedSessionReopenFailures.add(error)
+  }
+  return error
+}
+
+/** Removes the mark from every link a reader would find it on. */
+export function withoutSavedSessionReopenFailure(error: unknown): void {
+  findInErrorChain(error, (link) => {
+    savedSessionReopenFailures.delete(link)
+    return undefined
+  })
+}
+
+export function savedSessionReopenFailed(error: unknown): boolean {
+  return (
+    findInErrorChain(error, (link) => savedSessionReopenFailures.has(link) || undefined) ?? false
+  )
+}
+
 /** Cleanup wrappers retain the provider's typed refusal without changing their exit proof. */
 export function startupAcquisitionRefusal(
   error: unknown,

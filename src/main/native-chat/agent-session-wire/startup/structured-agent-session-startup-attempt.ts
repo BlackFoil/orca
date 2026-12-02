@@ -6,7 +6,6 @@ import {
 import type { StructuredAgentSessionProviderChildIdentity } from '../host/structured-agent-session-host-types'
 import { sameProviderChild } from '../host/structured-agent-session-provider-child'
 import {
-  STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS,
   STRUCTURED_AGENT_SESSION_STARTUP_LIMITS,
   type StructuredAgentSessionStartupAttempt,
   type StructuredAgentSessionStartupLimits
@@ -17,6 +16,7 @@ import {
   measureStartup,
   startupContractFailure,
   startupDue,
+  startupExitUnanswered,
   trackedStartup,
   type StructuredAgentSessionExpiredStartup,
   type StructuredAgentSessionStartupProgress,
@@ -44,6 +44,11 @@ export class StructuredAgentSessionStartupAttempts {
       /** The adapter answered nothing within the grace after its exit; cancel like expiry. */
       breach?: (breached: StructuredAgentSessionExpiredStartup & { agent: string }) => void
       settled?: (settled: StructuredAgentSessionStartupSettled) => void
+      /** A start settled ready in this process. */
+      becameReady?: (sessionId: string) => void
+      /** The adapter recorded how this child's acquisition ended: it answered within the grace,
+       *  so a start whose final write still holds its outcome is not a broken contract. */
+      ending?: (sessionId: string, child: StructuredAgentSessionProviderChildIdentity) => boolean
       limits?: Partial<StructuredAgentSessionStartupLimits>
       /** Use elapsed time; host clocks may be pinned. Defaults to the awake clock, so time the
        *  machine spends asleep never counts toward the ceiling. */
@@ -155,12 +160,13 @@ export class StructuredAgentSessionStartupAttempts {
       return
     }
     tracked.child = { generation: child.generation, fence: child.fence }
-    if (child.phase === 'ready') {
-      this.settle(sessionId, tracked, 'ready')
-      return
-    }
+    // An expired start never settles ready, even for a child published ready.
     if (tracked.expired) {
       this.expire(sessionId, tracked, null)
+      return
+    }
+    if (child.phase === 'ready') {
+      this.settle(sessionId, tracked, 'ready')
       return
     }
     this.markSpawned(tracked)
@@ -275,13 +281,16 @@ export class StructuredAgentSessionStartupAttempts {
     if (this.now() - tracked.registeredAt >= this.limits.ceilingMs) {
       this.expire(sessionId, tracked, 'ceiling')
     } else if (
-      tracked.rootExitAt !== null &&
-      this.now() - tracked.rootExitAt >= STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS
+      startupExitUnanswered(tracked, this.now(), () => this.recordedEnding(sessionId, tracked))
     ) {
       this.breach(sessionId, tracked)
     } else {
       this.schedule(sessionId, tracked)
     }
+  }
+
+  private recordedEnding(sessionId: string, tracked: Tracked): boolean {
+    return tracked.child !== null && this.deps.ending?.(sessionId, tracked.child) === true
   }
 
   /** Fires on a timer, so neither the adapter nor the session's serialized work can hold it. */
@@ -312,6 +321,9 @@ export class StructuredAgentSessionStartupAttempts {
 
   private settle(sessionId: string, tracked: Tracked, outcome: 'ready' | 'ended'): void {
     tracked.readiness.resolve(outcome)
+    if (outcome === 'ready' && !this.disposed) {
+      this.deps.becameReady?.(sessionId)
+    }
     this.report(
       tracked.expired && outcome === 'ended' ? tracked.expiry : this.measure(tracked, outcome)
     )

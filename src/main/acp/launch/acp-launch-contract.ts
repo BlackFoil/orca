@@ -200,6 +200,9 @@ export type AcpLaunchSpec = {
   launchAccount?: AcpLaunchAccount
   /** Writes sessions it cannot delete into the user's own history, so it runs no naming tasks. */
   keepsEverySession?: true
+  /** A saved session this agent failed to reopen continues, within a short window, in a replacement
+   *  that carries the chat's history; each reopen request waits at most `resumeTimeoutMs`. */
+  reopenRecovery?: { resumeTimeoutMs: number }
   /** Lets an agent that keeps every session run naming tasks anyway, each on a home of its own in
    *  `folder`, which Orca removes with everything the agent kept there once the task's process
    *  exits. Null runs none for this chat. */

@@ -5,6 +5,7 @@ import type {
 } from '../host/structured-agent-session-host-types'
 import {
   markProviderChildStarted,
+  matchingProviderChild,
   sameProviderChild
 } from '../host/structured-agent-session-provider-child'
 import {
@@ -131,9 +132,10 @@ function settleReady(
       if (endedWhileWriting) {
         return endedWhileWriting
       }
+      // The child stays starting through the write below; only a winning ready() marks it ready.
       if (
         !context.runtimeState.startupAttempts.onClock(event.sessionId, child) ||
-        !markProviderChildStarted(current, child)
+        !matchingProviderChild(current, child)
       ) {
         return 'stale'
       }
@@ -150,6 +152,21 @@ function settleReady(
           error
         })
       )
+      // Nothing awaits from here to ready(): Stop, the agent's own end, a replacement or the
+      // clock during the write each decide the start instead.
+      signal?.throwIfAborted()
+      const endedDuringWrite = ended()
+      if (endedDuringWrite) {
+        return endedDuringWrite
+      }
+      if (
+        context.sessions.get(event.sessionId) !== current ||
+        current.child?.phase !== 'starting' ||
+        !context.runtimeState.startupAttempts.onClock(event.sessionId, child) ||
+        !markProviderChildStarted(current, child)
+      ) {
+        return 'stale'
+      }
       const sourceChild = current.child
       context.runtimeState.startupAttempts.ready(event.sessionId, child)
       noteStructuredAgentSessionRuntimeOptions(current.child, event.reportedOptions, true)

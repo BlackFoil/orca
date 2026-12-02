@@ -21,7 +21,7 @@ import {
 
 /** A refused restart proves nothing until the lease is adjudicated and no owner handoff (a start
  *  proving itself, or recovery of one it could not stop) is under way. Its run fence names the run. */
-function chatWorkerSettledRun(sessionId: string): number | null {
+export function chatWorkerSettledRun(sessionId: string): number | null {
   const lease = getStructuredAgentSessionHost()?.deps.store.getRecord(sessionId)?.lease
   return lease !== undefined &&
     !lease.unreconciled &&
@@ -35,7 +35,7 @@ function chatWorkerSettledRun(sessionId: string): number | null {
  *  agent, no start under way), and either the host recorded its last owner's death or its relay is
  *  proven gone. A released owner with no death evidence (recovery that couldn't prove it gone) is
  *  unverifiable. */
-async function chatWorkerRunLiveness(sessionId: string): Promise<RunVerdict> {
+export async function chatWorkerRunLiveness(sessionId: string): Promise<RunVerdict> {
   const host = getStructuredAgentSessionHost()
   const record = readStructuredAgentSessionRecord(sessionId)
   const lease = host?.deps.store.getRecord(sessionId)?.lease
@@ -65,6 +65,16 @@ async function chatWorkerRunLiveness(sessionId: string): Promise<RunVerdict> {
   )
 }
 
+/** Whether the chat's owner was released, and the fence of the owner its death evidence names. */
+export function chatWorkerDeathEvidenceOwner(
+  sessionId: string
+): { claimStatus: string; ownerFence: number | undefined } | null {
+  const lease = getStructuredAgentSessionHost()?.deps.store.getRecord(sessionId)?.lease
+  return lease
+    ? { claimStatus: lease.claimStatus, ownerFence: lease.deathEvidence?.ownerFence }
+    : null
+}
+
 export abstract class RuntimeChatWorkerEvents extends RuntimeStructuredAgentHost {
   abstract onStructuredSessionStatusForMail(
     ...args: Parameters<OrcaRuntimeWithGetPtyRecordForPaneKey['onStructuredSessionStatusForMail']>
@@ -89,7 +99,10 @@ export abstract class RuntimeChatWorkerEvents extends RuntimeStructuredAgentHost
       runLiveness: chatWorkerRunLiveness,
       idleNow: (sessionId) =>
         chatWorkerSettledRun(sessionId) !== null &&
-        getStructuredAgentSessionHost()?.agentRunning(sessionId) === false
+        getStructuredAgentSessionHost()?.agentRunning(sessionId) === false,
+      cameUpThisProcess: (sessionId) =>
+        getStructuredAgentSessionHost()?.cameUpThisProcess(sessionId) === true,
+      deathEvidenceOwner: chatWorkerDeathEvidenceOwner
     })
     this.botSessions.requestFailed(failure)
   }

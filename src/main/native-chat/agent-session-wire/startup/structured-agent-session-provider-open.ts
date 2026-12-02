@@ -10,6 +10,8 @@ import {
   AgentSessionStartFailure,
   agentSessionStartFailure
 } from './structured-agent-session-start-failure'
+import { structuredAgentSessionVerdictReopenEvidence } from './structured-agent-session-reopen-evidence'
+import type { StructuredAgentSessionHostRuntimeState } from '../host/structured-agent-session-host-runtime-state'
 import {
   isStructuredAgentSessionStartupContractBreach,
   isStructuredAgentSessionStartupExpired
@@ -27,6 +29,7 @@ export type StructuredAgentSessionFailStartingChild = (
 export async function openStructuredAgentSessionProviderChild(
   context: StructuredAgentSessionProviderStartedContext & {
     failStartingChild: StructuredAgentSessionFailStartingChild
+    runtimeState: Partial<Pick<StructuredAgentSessionHostRuntimeState, 'reopenFailedStarts'>>
   },
   sessionId: string,
   child: StructuredAgentSessionProviderChildIdentity
@@ -65,6 +68,10 @@ export async function openStructuredAgentSessionProviderChild(
       return
     }
     const failure = agentSessionStartFailure(outcome)
+    // Before readiness ends, so a send that wakes on this verdict reads what it proved.
+    if (structuredAgentSessionVerdictReopenEvidence(failure)) {
+      context.runtimeState.reopenFailedStarts?.mark(sessionId, child)
+    }
     // Queued first so the start's row precedes any send that wakes on its verdict.
     const cleanup = context.failStartingChild(
       sessionId,

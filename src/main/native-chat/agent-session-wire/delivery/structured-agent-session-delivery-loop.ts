@@ -4,12 +4,12 @@ import type { StructuredAgentSessionDeliveryLoopDeps } from './structured-agent-
 // Recover earlier-process queued sends before any handover; running commands block input.
 
 import { beginStructuredAgentSessionInputHandover } from './structured-agent-session-input-handover'
-import { agentSessionFailureFact } from '../../../../shared/agent-session/failures/agent-session-failure'
 import type { StructuredAgentSessionStartClaim } from '../startup/structured-agent-session-agent-start'
 import type { StructuredAgentSessionProviderChildIdentity } from '../host/structured-agent-session-host-types'
 import {
   oldestQueuedSubmission,
   recordStructuredAgentSessionDeliveryFailure,
+  startThatEndedBeforeHandover,
   startThatFailedWhileQueued
 } from '../startup/structured-agent-session-start-failure-row'
 import type { StructuredAgentSessionPendingHandover } from './structured-agent-session-handover'
@@ -17,7 +17,6 @@ import { structuredAgentSessionNextHandover } from './structured-agent-session-o
 import { structuredAgentSessionCommandRunning } from '../operations/structured-agent-session-command-turn'
 import type { StructuredAgentSessionStartReadiness } from '../startup/structured-agent-session-start-readiness'
 import { holdRestartedStructuredAgentSessionSends } from '../termination/structured-agent-session-host-lifetime'
-import { structuredAgentSessionEndedChildFailure } from '../termination/structured-agent-session-ended-child-failure'
 import { waitsForCodexTurnOptions } from '../options/structured-agent-session-message-options'
 import { sameProviderChild } from '../host/structured-agent-session-provider-child'
 import { DeliveryProgress } from './structured-agent-session-delivery-progress'
@@ -195,7 +194,9 @@ export class StructuredAgentSessionDeliveryLoop {
     if (this.deps.startFlights?.get(sessionId)) {
       return { start: await progress.claim(sessionId, this.deps, oldest.clientMessageId) }
     }
-    const failedStart = await startThatFailedWhileQueued(session, oldest)
+    const failedStart = await startThatFailedWhileQueued(session, oldest, (ended) =>
+      this.reopenFailedStart(sessionId, ended)
+    )
     if (failedStart) {
       return this.fail(sessionId, failedStart, oldest.clientMessageId)
     }
@@ -236,22 +237,11 @@ export class StructuredAgentSessionDeliveryLoop {
     const { child } = session
     const awaitedChild = child && sameProviderChild(child, awaited) ? child : null
     if (!awaitedChild) {
-      const ended = session.lastEndedChild
-      const endedFailure = ended ? structuredAgentSessionEndedChildFailure(ended) : undefined
       // User Stop/close is not start failure; re-derive after closed-send settlement.
-      if (endedFailure === null) {
-        return 'continue'
-      }
-      return this.fail(
-        sessionId,
-        {
-          startKey: awaited.generation,
-          cause: endedFailure ??
-            // Gone with no end observed: nothing says the provider stopped.
-            { failure: agentSessionFailureFact('startFailed') }
-        },
-        clientMessageId
+      const gone = startThatEndedBeforeHandover(session, awaited, (ended) =>
+        this.reopenFailedStart(sessionId, ended)
       )
+      return gone ? this.fail(sessionId, gone, clientMessageId) : 'continue'
     }
     // Stop may take the lane during readiness; recheck before steering into work it is ending.
     // A kept agent that ended before this acquisition takes no send: its exit wakes a fresh start.
@@ -321,6 +311,13 @@ export class StructuredAgentSessionDeliveryLoop {
       )
     }
     return 'continue'
+  }
+
+  private reopenFailedStart(
+    sessionId: string,
+    child: { generation: string | null; fence: number }
+  ): boolean {
+    return this.deps.reopenFailedStart?.(sessionId, child) === true
   }
 
   /** Clear under serialization so the next accept can wake a new loop. */

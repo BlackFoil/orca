@@ -151,6 +151,8 @@ export class StructuredAgentSessionHost {
   readModelCatalog = this.reads.readModelCatalog
   childAccountHome = this.reads.childAccountHome
   agentRunning = this.reads.agentRunning
+  /** This chat's agent came up in this process, so it was not started by an earlier Orca. */
+  cameUpThisProcess = (sessionId: string): boolean => this.runtimeState.cameUp.has(sessionId)
   releaseOffAccount = (...a: [string, () => boolean]) => this.conversationDelivery.offAccount(...a)
 
   handleAdapterEvent = (e: Parameters<EventRecovery['handle']>[0]) => this.eventRecovery.handle(e)

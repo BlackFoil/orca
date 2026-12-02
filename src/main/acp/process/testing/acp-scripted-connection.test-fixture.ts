@@ -9,6 +9,8 @@ import type { AcpAgentConnectionOptions } from '../acp-agent-connection'
 import { AcpAgentExitedError, AcpConnectionClosedError } from '../../transport/acp-errors'
 import { AcpSessionRuntime } from '../../protocol/acp-session-runtime'
 import type { AcpStructuredConnection } from '../acp-structured-connection'
+import type { AcpKeptSession } from '../acp-kept-session'
+import { withLostProviderOutcome } from '../../../provider-process/provider-process-exit-status'
 import { AcpScriptedAgent } from './acp-scripted-agent.test-support'
 export const PID = 4242
 
@@ -23,8 +25,13 @@ export class FakeAcpChild extends AcpSessionRuntime implements AcpStructuredConn
   private exitListeners: ((exit: ProviderProcessExit) => void)[] = []
   private closing = false
   private lostWith: Error | undefined
+  private lostEarly: Error | undefined
   private exitedWith: ProviderProcessExit | null = null
   closes = 0
+  /** As the production connection: a fresh process reattaches nothing. */
+  readonly kept: AcpKeptSession | null = null
+  /** Off: a lost outcome shows only on `exitStatus`, as a relay that reports it late does. */
+  stampLostOutcome = true
 
   closeSession = (sessionId: string, timeoutMs = 10_000): Promise<unknown> =>
     this.peer.request('session/close', { sessionId }, { timeoutMs, onTimeout: 'cancel' })
@@ -62,16 +69,29 @@ export class FakeAcpChild extends AcpSessionRuntime implements AcpStructuredConn
   get exitStatus(): ProviderProcessExit | null {
     return this.exitedWith
   }
+  get lostBeforeExit(): Error | undefined {
+    return this.lostEarly
+  }
   pauseReading(): void {
     this.agent.stdout.pause()
   }
   resumeReading(): void {
     this.agent.stdout.resume()
   }
-  /** Override to simulate a close without proven exit. */
+  /** Override to simulate a close without proven exit; a `true` answer must follow `exit()`. */
   proveClose = async (): Promise<boolean> => {
     this.exit()
     return true
+  }
+  /** Holds Orca's close until `release`, which exits the agent and then proves the close. */
+  holdClose(): { release: () => void } {
+    const held = Promise.withResolvers<void>()
+    this.proveClose = async () => {
+      await held.promise
+      this.exit()
+      return this.exited
+    }
+    return { release: () => held.resolve() }
   }
   override close(error?: Error): Promise<boolean> {
     this.closes += 1
@@ -92,6 +112,9 @@ export class FakeAcpChild extends AcpSessionRuntime implements AcpStructuredConn
           : new AcpAgentExitedError(this.stderr || `${this.launch.command} exited`, this.stderr)),
       this.spawnAbsence
     )
+    if (this.stampLostOutcome) {
+      withLostProviderOutcome(error, status)
+    }
     super.close(error)
     this.connectionOptions.onExit?.(error, { expected: this.closing, exit: status })
     for (const listener of this.exitListeners.splice(0)) {
@@ -103,6 +126,7 @@ export class FakeAcpChild extends AcpSessionRuntime implements AcpStructuredConn
     if (this.closing || this.exitedWith) {
       return
     }
+    this.lostEarly ??= error
     this.connectionOptions.onClose?.(error)
   }
 }
