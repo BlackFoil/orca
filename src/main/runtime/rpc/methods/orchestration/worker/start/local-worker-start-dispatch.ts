@@ -13,6 +13,7 @@ import { qualifyLiveWorkerFollowUp } from './admission/worker-start-authority'
 import { prepareRetainedWorkerChat } from '../follow-up/worker-follow-up-placement'
 import { assertWorkerFollowUpUnclaimed } from '../../../../../orchestration/db/dispatch-context/worker-follow-up-lineage'
 import type { WorkerEffect } from './placement/worker-placement-topology'
+import type { WorkerWorktreeCreationTarget } from './placement/worker-worktree-creation'
 
 export function createLocalWorkerStartDispatch(
   {
@@ -34,7 +35,7 @@ export function createLocalWorkerStartDispatch(
     createsWorktree,
     mode,
     resolvedWorktreeId,
-    repoSelector,
+    creationTarget,
     agent,
     launchReceipt
   }: {
@@ -43,7 +44,7 @@ export function createLocalWorkerStartDispatch(
     createsWorktree: boolean
     mode: WorkerStartModeReceipt
     resolvedWorktreeId: string | undefined
-    repoSelector: string | undefined
+    creationTarget: WorkerWorktreeCreationTarget | undefined
     agent: TuiAgent | undefined
     launchReceipt: OrchestrationWorkerLaunchReceipt
   }
@@ -88,8 +89,10 @@ export function createLocalWorkerStartDispatch(
     worktree: requestedWorktree,
     mode,
     resolvedWorktreeId: resolvedWorktreeId ?? null,
+    parentWorkspaceId: creationTarget?.parentWorktreeId ?? creationTarget?.parentFolderWorkspace,
+    parentHostId: creationTarget?.parentHostId,
     name: params.name ?? null,
-    repo: repoSelector ?? params.repo ?? null,
+    repo: creationTarget?.repoSelector ?? params.repo ?? null,
     baseBranch: params.baseBranch ?? null,
     terminal: params.terminal ?? null,
     agent: agent ?? null,

@@ -1,4 +1,5 @@
 import type { RuntimeTerminalCreate } from '../../../../../../../../shared/terminal/runtime/runtime-terminal-create-contract'
+import type { ExecutionHostId } from '../../../../../../../../shared/execution-host/execution-host'
 /** Create PTY worktrees agent-first; structured workers create sessions afterwards without startup agents. Setup/default tabs/lineage stay identical. */
 
 import type { AgentLaunchPreferences } from '../../../../../../../../shared/agent-session/lifecycle/operations/agent-session-host-authority'
@@ -21,6 +22,7 @@ import { bindWorkerTerminal } from '../../../../../../orchestration/db/worker-te
 export type WorkerWorktreeCreationTarget = {
   repoSelector: string
   parentWorktreeId?: string
+  parentHostId?: ExecutionHostId | null
   /** Set instead of `parentWorktreeId` when the caller is a folder workspace (a bot's home, say). */
   parentFolderWorkspace?: WorkspaceKey
   /** The paired coordinator's own workspace, on its machine. */
@@ -78,7 +80,9 @@ export async function resolveWorkerWorktreeCreationTarget(args: {
     })
   return {
     repoSelector: repo ?? callerWorktree.repoId,
-    ...(requestedWorktree === 'new-child' ? { parentWorktreeId: callerWorktree.id } : {})
+    ...(requestedWorktree === 'new-child'
+      ? { parentWorktreeId: callerWorktree.id, parentHostId: callerWorktree.hostId }
+      : {})
   }
 }
 

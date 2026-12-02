@@ -18,7 +18,7 @@ import {
 
 function locateWorker(
   runtime: RpcContext['runtime'],
-  worker: LiveWorkerWorktree
+  worker: Exclude<LiveWorkerWorktree, { startParentWorkspaceId: string | null }>
 ): LiveWorkerLocation | null {
   if (worker.worktreeId !== null) {
     return worker
@@ -52,20 +52,37 @@ async function liveChildWorktreeIds(
   parent: Pick<RuntimeWorktreeRecord, 'id' | 'hostId' | 'childWorktreeIds'>
 ): Promise<string[] | undefined> {
   const isFolder = folderIdOfSelector(parent.id) !== undefined
-  if (!isFolder && parent.childWorktreeIds.length === 0) {
-    return []
-  }
   const workers = await runtime.readLiveWorkerWorktrees(
     isFolder ? undefined : parent.childWorktreeIds,
     signal
   )
   const locations: LiveWorkerLocation[] = []
+  let locationUnverified = false
   for (const worker of workers) {
+    if ('startParentWorkspaceId' in worker) {
+      if (
+        (worker.hostId === null || parent.hostId == null || worker.hostId === parent.hostId) &&
+        (!worker.startParentWorkspaceId ||
+          normalizeWorkspaceSessionKeyToWorkspaceId(worker.startParentWorkspaceId) === parent.id)
+      ) {
+        throw new Error(
+          'A worker start is in progress. Wait for it to finish starting or pass --force to remove this workspace.'
+        )
+      }
+      continue
+    }
+    if (!isFolder && parent.childWorktreeIds.length === 0) {
+      continue
+    }
     const location = locateWorker(runtime, worker)
     if (!location) {
-      return undefined
+      locationUnverified = true
+    } else {
+      locations.push(location)
     }
-    locations.push(location)
+  }
+  if (locationUnverified) {
+    return undefined
   }
   if (isFolder) {
     const store = runtime.requireStore()

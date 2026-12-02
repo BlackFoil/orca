@@ -40,7 +40,7 @@ afterEach(async () => {
   await removeTree(testState.dir)
 })
 
-it('refuses a live child, reports explicit detachment, and accepts a settled child', async () => {
+async function initRemovalRepo() {
   testState.dir = await realpath(await mkdtemp(join(tmpdir(), 'orca-child-worker-rm-')))
   const repoPath = join(testState.dir, 'repo')
   await mkdir(repoPath)
@@ -62,6 +62,59 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
   await loadWorktreeRemovalRecordsForStore(store)
   const repo = makeRepo({ id: 'repo', path: repoPath })
   store.addRepo(repo)
+  return { git, repo, repoPath, store }
+}
+
+function connectRemovalCli(
+  runtime: OrcaRuntimeService,
+  repoPath: string,
+  isLegacyHost = () => false
+) {
+  const rpc = new RpcDispatcher({
+    runtime,
+    methods: [...WORKTREE_METHODS, ...FOLDER_WORKSPACE_METHODS]
+  })
+  const client = new RuntimeClient(testState.dir, undefined, null, 'test-host', 'orca')
+  vi.spyOn(client, 'call').mockImplementation(async (method, params, options) => {
+    if (method === 'status.get') {
+      return {
+        id: method,
+        ok: true,
+        result: runtime.getStatus(),
+        _meta: { runtimeId: runtime.getRuntimeId() }
+      }
+    }
+    const selection = options?.requestSelection
+    const request = selection?.paramsForStatus(runtime.getStatus()) ?? params
+    selection?.onDispatch?.()
+    const reply = await rpc.dispatch({
+      id: method,
+      authToken: 'test',
+      method,
+      params:
+        isLegacyHost() && request && typeof request === 'object'
+          ? { ...request, includeLiveChildWorkers: undefined, reportDetachedChildren: undefined }
+          : request
+    })
+    if (!reply.ok) {
+      throw new RuntimeClientError(reply.error.code, reply.error.message, reply.error.data)
+    }
+    return reply
+  })
+  return (id: string, force = false) =>
+    dispatch(['worktree', 'rm'], {
+      client,
+      cwd: repoPath,
+      flags: new Map<string, string | boolean>([
+        ['worktree', `id:${id}`],
+        ['force', force]
+      ]),
+      json: true
+    })
+}
+
+it('refuses a live child, reports explicit detachment, and accepts a settled child', async () => {
+  const { git, repo, repoPath, store } = await initRemovalRepo()
   function addWorktree(name: string, parent?: { id: string; name: string }) {
     const path = join(testState.dir, name)
     git('worktree', 'add', '-qb', name, path)
@@ -121,49 +174,9 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
     const provider = new LocalPtyProvider()
     const runtime = new OrcaRuntimeService(store, undefined, { getLocalProvider: () => provider })
     runtime.setOrchestrationDb(db)
-    const rpc = new RpcDispatcher({
-      runtime,
-      methods: [...WORKTREE_METHODS, ...FOLDER_WORKSPACE_METHODS]
-    })
-    const client = new RuntimeClient(testState.dir, undefined, null, 'test-host', 'orca')
     let legacyHost = false
-    vi.spyOn(client, 'call').mockImplementation(async (method, params, options) => {
-      if (method === 'status.get') {
-        return {
-          id: method,
-          ok: true,
-          result: runtime.getStatus(),
-          _meta: { runtimeId: runtime.getRuntimeId() }
-        }
-      }
-      const selection = options?.requestSelection
-      const request = selection?.paramsForStatus(runtime.getStatus()) ?? params
-      selection?.onDispatch?.()
-      const reply = await rpc.dispatch({
-        id: method,
-        authToken: 'test',
-        method,
-        params:
-          legacyHost && request && typeof request === 'object'
-            ? { ...request, includeLiveChildWorkers: undefined, reportDetachedChildren: undefined }
-            : request
-      })
-      if (!reply.ok) {
-        throw new RuntimeClientError(reply.error.code, reply.error.message, reply.error.data)
-      }
-      return reply
-    })
+    const remove = connectRemovalCli(runtime, repoPath, () => legacyHost)
     const output = vi.spyOn(console, 'log').mockImplementation(() => {})
-    const remove = (id: string, force = false) =>
-      dispatch(['worktree', 'rm'], {
-        client,
-        cwd: repoPath,
-        flags: new Map<string, string | boolean>([
-          ['worktree', `id:${id}`],
-          ['force', force]
-        ]),
-        json: true
-      })
 
     await expect(remove(parent.id)).rejects.toMatchObject({
       code: 'worktree_has_live_children',
@@ -265,6 +278,51 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
     })
     expect(legacyReceipt.detachedChildWorktreeIds).toBeUndefined()
     expect(store.getWorkspaceLineage(folderChildKey)).toBeUndefined()
+  } finally {
+    db.close()
+  }
+})
+
+it.each([
+  { scope: 'only its recorded parent', recordsParent: true },
+  { scope: 'every workspace on the host without a recorded parent', recordsParent: false }
+])('an unplaced worker start blocks $scope', async ({ recordsParent }) => {
+  const { git, repo, repoPath, store } = await initRemovalRepo()
+  const parentPath = join(testState.dir, 'parent')
+  const otherPath = join(testState.dir, 'other')
+  git('worktree', 'add', '-qb', 'parent', parentPath)
+  git('worktree', 'add', '-qb', 'other', otherPath)
+  const parentId = composeWorktreeId(repo.id, parentPath)
+  const otherId = composeWorktreeId(repo.id, otherPath)
+  const db = new OrchestrationDb(':memory:')
+  try {
+    const task = db.createTask({ runId: 'run_legacy_local', spec: 'Start a child worker' })
+    db.createStartingWorkerDispatch({
+      taskId: task.id,
+      startOptions: {
+        worktree: 'new-child',
+        resolvedWorktreeId: null,
+        ...(recordsParent ? { parentWorkspaceId: parentId, parentHostId: 'local' } : {})
+      },
+      creator: { kind: 'system' },
+      maxDepth: 1
+    })
+    const provider = new LocalPtyProvider()
+    const runtime = new OrcaRuntimeService(store, undefined, { getLocalProvider: () => provider })
+    runtime.setOrchestrationDb(db)
+    const remove = connectRemovalCli(runtime, repoPath)
+    const inProgress = { message: expect.stringContaining('A worker start is in progress') }
+    await expect(remove(parentId)).rejects.toMatchObject(inProgress)
+    expect(existsSync(parentPath)).toBe(true)
+    if (recordsParent) {
+      await remove(otherId)
+      expect(existsSync(otherPath)).toBe(false)
+    } else {
+      await expect(remove(otherId)).rejects.toMatchObject(inProgress)
+      expect(existsSync(otherPath)).toBe(true)
+    }
+    await remove(parentId, true)
+    expect(existsSync(parentPath)).toBe(false)
   } finally {
     db.close()
   }

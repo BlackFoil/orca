@@ -123,6 +123,7 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
   const setupDecision = createsWorktree ? (params.setup ?? 'inherit') : 'not_applicable'
   const creationSetupSource = params.setup ? 'explicit_request' : 'orchestration_default'
   const runId = args.bindRunId()
+  const parentLink = federatedAttachParent(childParent)
   const started = db.createStartingWorkerDispatch({
     creator: resolveDispatchCreator(runtime, params.from, args.callerSession),
     maxDepth: runtime.getNestedWorkerMaxDepth(),
@@ -137,6 +138,7 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
       on: server.environmentId,
       serverName: server.name,
       worktree,
+      parentWorkspaceId: parentLink.crossStoreParent?.workspaceKey,
       name: params.name ?? null,
       repo: params.repo ?? null,
       baseBranch: params.baseBranch ?? null,
@@ -196,7 +198,7 @@ export async function startFederatedWorker(args: FederatedWorkerStartRequest): P
             protocolVersion: federationProtocolVersion,
             // A server creates new-child as top-level plus this parent, so older servers parse it too.
             worktree: createsWorktree ? 'new-top-level' : worktree,
-            ...federatedAttachParent(childParent),
+            ...parentLink,
             name: params.name,
             repo: params.repo,
             baseBranch: params.baseBranch,
