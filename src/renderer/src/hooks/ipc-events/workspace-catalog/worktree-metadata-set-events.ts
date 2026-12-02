@@ -88,6 +88,7 @@ export function applyHostWorkspaceRowEvent(
   event: RuntimeClientEvent
 ): boolean {
   if (event.type === 'worktreeTerminalSleepState') {
+    console.warn('[slept-diag]', 'sleepEvent', JSON.stringify(event))
     applyHostWorktreeTerminalSleepState(environmentId, event)
     applyHostSleptTerminals(environmentId, event)
     return true

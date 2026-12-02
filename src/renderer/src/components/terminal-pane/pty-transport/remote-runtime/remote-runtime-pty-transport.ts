@@ -451,6 +451,7 @@ export function createRemoteRuntimePtyTransport(
     // Why: any recovery transition after the ack (a stale send, a close, the deadline) re-holds typing.
     inputReadySubscription = null
     const leftLatchForRetry = previousRecoveryPhase === 'disconnected' && recovery.isActive
+    if (previousRecoveryPhase !== recovery.currentPhase) console.warn('[slept-diag]', 'phase', tabId, previousRecoveryPhase, '->', recovery.currentPhase, handle)
     previousRecoveryPhase = recovery.currentPhase
     // Why: a wake belongs to the attempt it started; a failed or parked one must not wake a later reconnect.
     if (recovery.currentPhase !== 'recovering' || recovery.awaitingExternalTrigger) {
@@ -1384,6 +1385,7 @@ export function createRemoteRuntimePtyTransport(
     const keysFollowWake = Boolean(
       paneHandle && wakesSleptTerminal && hostHandle !== paneHandle && keepsTypingThroughWake()
     )
+    console.warn('[slept-diag]', 'mirrorBind', tabId, { paneHandle, hostHandle, wakesSleptTerminal, keysFollowWake, keeps: keepsTypingThroughWake(), notifySpawn })
     if (paneHandle && keysFollowWake) {
       // Why: opening a slept pane is the user's wake, so the terminal the host wakes it into is the one typed into.
       recoveryInputHold.retarget(paneHandle, { handle: hostHandle, incarnationId: null })
@@ -1966,6 +1968,7 @@ export function createRemoteRuntimePtyTransport(
   }
 
   function discardPendingInput(): void {
+    console.warn('[slept-diag]', 'discardPendingInput', tabId, handle, new Error().stack?.split('\n').slice(1, 5).join(' | '))
     heldInputRelease = null
     recoveryInputHold.discard()
     inputJournal.discard()
@@ -2076,6 +2079,7 @@ export function createRemoteRuntimePtyTransport(
       return
     }
     userWakeRequested = true
+    console.warn('[slept-diag]', 'requestUserWake', tabId, handle, 'slept', handle ? isHostSleptTerminal(currentRuntimeEnvironmentId, handle) : null, 'phase', recovery.currentPhase, 'connected', connected)
     if (handle && isHostSleptTerminal(currentRuntimeEnvironmentId, handle)) {
       sleptWakeHandle = handle
     }
@@ -2095,6 +2099,7 @@ export function createRemoteRuntimePtyTransport(
       return
     }
     const endpoint = pending.expectation.endpoint
+    console.warn('[slept-diag]', 'settleBind', tabId, { endpoint: endpoint?.handle ?? null, boundHandle, keysFollowWake, wake: pending.wake })
     if (endpoint && endpoint.handle !== boundHandle && !keysFollowWake) {
       // Why: keys typed at the old screen never reach its replacement (#10065); dropping them here shows the notice.
       inputBatcher.clear()
@@ -2693,6 +2698,7 @@ export function createRemoteRuntimePtyTransport(
         nextIncarnationId !== null &&
         authoritativePtyIncarnationId !== nextIncarnationId)
     // A newly learned stamp is not evidence that held typing belongs to another process.
+    console.warn('[slept-diag]', 'rebind', tabId, { handle, nextHandle, changed, wokeForUse, sleptWakeHandle, keeps: keepsTypingThroughWake() })
     if (changed && wokeForUse && handle && handle === sleptWakeHandle && keepsTypingThroughWake()) {
       heldInputRelease = null
       inputJournal.discard()
@@ -2736,6 +2742,7 @@ export function createRemoteRuntimePtyTransport(
         leafId
       },
       (update) => {
+        console.warn('[slept-diag]', 'publishedHandle', tabId, { previousHandle, handle, connected, surfacePresent: update.surfacePresent, terminalHandle: update.terminalHandle, phase: recovery.currentPhase })
         if (destroyed || !connected || handle !== previousHandle) {
           clearPublishedHandleWait()
           return
@@ -2791,6 +2798,7 @@ export function createRemoteRuntimePtyTransport(
   }
 
   function handleRemoteTerminalError(error: unknown): void {
+    console.warn('[slept-diag]', 'remoteTerminalError', tabId, handle, String(error))
     const message = runtimeTerminalErrorMessage(error)
     if (message.includes(ownerChanged)) {
       void reconcilePaneOwner(desiredViewport ?? {})
@@ -3661,6 +3669,7 @@ export function createRemoteRuntimePtyTransport(
     // Why: a slept pane the server names no terminal for still wakes into its own; typing goes to that terminal.
     const wake =
       !options.sessionId && opts.keepTypeAheadThroughWake?.() === true && keepsTypingThroughWake()
+    console.warn('[slept-diag]', 'connectHolding', tabId, { sessionId: options.sessionId ?? null, newTerminal, wake, replay, status: opts.keepTypeAheadThroughWake?.() ?? null })
     isFirstConnect = false
     const expected =
       newTerminal || wake
@@ -4245,6 +4254,7 @@ export function createRemoteRuntimePtyTransport(
       if (inputKind === 'driving') {
         requestUserWake()
       }
+      console.warn('[slept-diag]', 'sendInput', tabId, JSON.stringify(data), inputKind, { connected, handle, phase: recovery.currentPhase, holding: recoveryInputHold.isHolding(), beforeBind: recoveryInputHold.isHoldingBeforeBind(), shouldHold: shouldHoldInput() })
       if (releaseThenShouldHold(inputKind)) {
         if (!data) {
           return true

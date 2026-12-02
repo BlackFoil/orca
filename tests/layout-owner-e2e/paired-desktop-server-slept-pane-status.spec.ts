@@ -147,6 +147,13 @@ for (const [switchName, owner] of SWITCH_SETTINGS) {
       const client = await launchPairedElectronClient(host.offer, testInfo, 'slept-pane-wake', {
         extraEnv
       })
+      // DIAG: print the transport's wake decisions.
+      client.page.on('console', (message) => {
+        const text = message.text()
+        if (text.includes('[slept-diag]')) {
+          console.log(`[${switchName}/${sleptBy}] ${Date.now()} ${text}`)
+        }
+      })
       try {
         const added = await host.client.call<{ repo: { id: string } }>('repo.add', {
           path: testRepoPath,
@@ -154,6 +161,7 @@ for (const [switchName, owner] of SWITCH_SETTINGS) {
         })
         const worktreeId = await waitForWorktree(host, added.result.repo.id)
         const slept = await createServerTerminal(host, worktreeId)
+        console.log(`[${switchName}/${sleptBy}] DIAG slept tab ${slept.webTabId}`)
         await showServerTab(client.page, client.environmentId, worktreeId, slept.webTabId)
         if (sleptBy === 'the desktop sidebar') {
           await sleepFromSidebar(client.page, worktreeId)
@@ -176,7 +184,9 @@ for (const [switchName, owner] of SWITCH_SETTINGS) {
           )
           .toBe(0)
 
+        console.log(`[${switchName}/${sleptBy}] ${Date.now()} DIAG slept; showing`)
         await showServerTab(client.page, client.environmentId, worktreeId, slept.webTabId)
+        console.log(`[${switchName}/${sleptBy}] ${Date.now()} DIAG shown; status ${await paneStart(client.page, slept.webTabId, slept.leafId)}`)
         await focusActiveTerminalInput(client.page)
         await client.page.keyboard.type("echo WOKE''_PANE")
         await client.page.keyboard.press('Enter')
