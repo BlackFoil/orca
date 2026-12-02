@@ -2,6 +2,7 @@ import {
   normalizeAgentStatusPayload,
   type ParsedAgentStatusPayload
 } from '../../../agent-status/contracts/agent-status-types'
+import { isAgentStatusHeldOpenByChildWork } from '../../../agent-status/lifecycle/agent-lead-status-fold'
 import { readFirstString } from '../../interactive-tool'
 import type { AntigravityChildWork } from '../../listener-event'
 import type { HookListenerState } from '../../listener-state'
@@ -95,6 +96,15 @@ export function normalizeAntigravityEvent(
   ) {
     if (conversationId) {
       const work = antigravityChildWork(state, paneKey)
+      if (!work.subagentParent && lastStatus?.payload.state !== 'done') {
+        work.subagentParent =
+          readFirstString(hookPayload, [
+            'rootConversationId',
+            'root_conversation_id',
+            'parentConversationId',
+            'parent_conversation_id'
+          ]) ?? knownRootId
+      }
       const open = (work.openSubagents ??= new Set())
       const childToolName = readAntigravityToolCall(hookPayload).toolName
       if (eventName === 'PreInvocation') {
@@ -144,6 +154,17 @@ export function normalizeAntigravityEvent(
     delete existingWork.openSubagents
     delete existingWork.swarmWaitParked
     delete existingWork.swarmWaitParkedChildren
+  }
+  // Recover helper ownership across restarts when the restored row was held open by subagents.
+  if (
+    conversationId &&
+    !state.antigravityChildWorkByPaneKey.get(paneKey)?.subagentParent &&
+    lastStatus?.payload.agentType === 'antigravity' &&
+    lastStatus.providerSession?.id === conversationId &&
+    lastStatus.payload.workingMode !== 'monitoring' &&
+    isAgentStatusHeldOpenByChildWork(lastStatus.payload)
+  ) {
+    antigravityChildWork(state, paneKey).subagentParent = conversationId
   }
   const pendingHelpersIdle = state.antigravityChildWorkByPaneKey.get(paneKey)
   // The parent's busy or swarm_wait Stop may land after its last subagent's; only other parent work reopens the run.
@@ -206,7 +227,10 @@ export function normalizeAntigravityEvent(
   // agy ends the parent's turn with fullyIdle=false while its helpers run, or on swarm_wait while
   // parked for swarm posts; either way helpers hold the pane open.
   const heldOpenByHelpers =
-    stopParkedBySwarmWait || (stopStillBusy && childWork?.subagentParent !== undefined)
+    stopParkedBySwarmWait ||
+    (stopStillBusy &&
+      childWork?.subagentParent !== undefined &&
+      !isAntigravityStopFailed(hookPayload))
   // A backgrounded command holds it the same way, as monitoring so silence can still bound it.
   const heldOpenByCommands =
     stopStillBusy && !heldOpenByHelpers && (childWork?.commands?.size ?? 0) > 0

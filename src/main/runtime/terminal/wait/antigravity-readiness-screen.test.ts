@@ -441,4 +441,146 @@ describe('Antigravity TUI readiness (issue #54349)', () => {
     })
     expect(unsafeSent).toEqual([])
   })
+
+  it('reads idle composer with active subagents and overflow rows, honors live turn-end hooks, and holds busy/draft/banner screens (#54976)', () => {
+    const idleTwoSubagents = [
+      '● Spawned 2 subagents (ctrl+o to expand)',
+      '  Launched both',
+      RULE,
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      RULE,
+      '  ● Agent(self: Worker B) · Gemini 3.5 Flash Lite  Run sleep 30 · 4s',
+      '  ● Agent(self: Worker A) · Gemini 3.5 Flash Lite  Sleep for 30 seconds · 5s',
+      RULE,
+      '? for shortcuts                                auto · Gemini 4 Neon · high · 2 subagent(s)'
+    ]
+    const idleMixedTray = [
+      RULE,
+      '>',
+      RULE,
+      '  ● Agent(self: Worker A) · Gemini 3.5 Flash Lite  Run sleep 30 · 4s',
+      '  ● [14:46:49] sleep 300 running',
+      RULE,
+      '? for shortcuts                  auto · Gemini 4 Neon · high · 1 subagent(s) · 1 task(s)'
+    ]
+    const idleOverflowSubagents = [
+      RULE,
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)',
+      RULE,
+      '  ● Agent(self: W7) · Gemini 3.5 Flash Lite  Run sleep 40 · 3s',
+      '  ● Agent(self: W6) · Gemini 3.5 Flash Lite  Sleep for 40 seconds · 6s',
+      '  ● Agent(self: W5) · Gemini 3.5 Flash Lite  Messaged Parent Agent · 10s',
+      '  ● Agent(self: W4) · Gemini 3.5 Flash Lite  Messaged Parent Agent · 14s',
+      '  ↓ 4 more',
+      RULE,
+      '? for shortcuts           auto · Gemini 4 Neon · high · 7 subagent(s) · 1 task(s) · /tasks'
+    ]
+    const idleScrolledOverflow = [
+      RULE,
+      '>',
+      RULE,
+      '  ↑ 2 more',
+      '  ● Agent(self: W5) · Gemini 3.5 Flash Lite  Messaged Parent Agent · 10s',
+      '  ● Agent(self: W4) · Gemini 3.5 Flash Lite  Messaged Parent Agent · 14s',
+      '  ↓ 2 more',
+      RULE,
+      '? for shortcuts'
+    ]
+
+    expect(
+      evaluateAgentStateRules('antigravity', { readScreenLines: () => idleTwoSubagents })
+    ).toMatchObject({
+      state: 'idle',
+      strength: 'strong',
+      requiresQuiet: true,
+      ruleId: 'composer_ready_background_tasks'
+    })
+    expect(
+      evaluateAgentStateRules('antigravity', { readScreenLines: () => idleMixedTray })
+    ).toMatchObject({
+      state: 'idle',
+      strength: 'strong',
+      requiresQuiet: true,
+      ruleId: 'composer_ready_background_tasks'
+    })
+    expect(
+      evaluateAgentStateRules('antigravity', { readScreenLines: () => idleOverflowSubagents })
+    ).toMatchObject({
+      state: 'idle',
+      strength: 'strong',
+      requiresQuiet: true,
+      ruleId: 'composer_ready_background_tasks_overflow'
+    })
+    expect(
+      evaluateAgentStateRules('antigravity', { readScreenLines: () => idleScrolledOverflow })
+    ).toMatchObject({
+      state: 'idle',
+      strength: 'strong',
+      requiresQuiet: true,
+      ruleId: 'composer_ready_background_tasks_overflow'
+    })
+
+    // Busy, draft, announcement banner, and overflow-without-items screens must still hold.
+    const busySubagents = [
+      ...idleTwoSubagents.slice(0, -1),
+      'esc to cancel                                  auto · Gemini 4 Neon · high · 2 subagent(s)'
+    ]
+    const draftSubagents = [
+      RULE,
+      '> unsent draft',
+      RULE,
+      '  ● Agent(self: Worker A) · Gemini 3.5 Flash Lite  Run sleep 30 · 4s',
+      RULE,
+      '                                               auto · Gemini 4 Neon · high · 1 subagent(s)'
+    ]
+    const bannerSubagents = ['┃ esc to dismiss', ...idleTwoSubagents.slice(2)]
+    const overflowWithoutTask = [RULE, '>', RULE, '  ↓ 4 more', RULE, '? for shortcuts']
+    for (const screen of [busySubagents, draftSubagents, bannerSubagents, overflowWithoutTask]) {
+      expect(
+        evaluateAgentStateRules('antigravity', { readScreenLines: () => screen })
+      ).toMatchObject({ state: 'hold', ruleId: 'composer_not_shown' })
+    }
+
+    // Live turn-end hook evidence settles delivery/tui-idle even when screen rules hold, while working hooks defer and screen vetoes still win.
+    const unknownScreen = {
+      lines: ['Antigravity CLI 1.5.22', 'custom footer'],
+      alternateScreen: false
+    }
+    expect(
+      evaluateTuiIdle(
+        ptyTuiIdleEvidence(
+          makeSource({
+            readRuledScreen: () => unknownScreen,
+            getHookTurn: () => ({ state: 'done', blockedReason: null })
+          }),
+          makePty({ lastOutputAt: FIXED_NOW - 100 }),
+          () => ''
+        )
+      )
+    ).toEqual({ kind: 'ready-strong' })
+    expect(
+      evaluateTuiIdle(
+        ptyTuiIdleEvidence(
+          makeSource({
+            readRuledScreen: () => ({ lines: ANNOUNCEMENT_NEON_LINES, alternateScreen: false }),
+            getHookTurn: () => ({ state: 'done', blockedReason: null })
+          }),
+          makePty(),
+          () => ''
+        )
+      )
+    ).toEqual({ kind: 'pending', quietForeground: 'closed' })
+    expect(
+      evaluateTuiIdle(
+        ptyTuiIdleEvidence(
+          makeSource({
+            readRuledScreen: () => ({ lines: idleTwoSubagents, alternateScreen: false }),
+            getHookTurn: () => ({ state: 'working', blockedReason: null })
+          }),
+          makePty(),
+          () => ''
+        )
+      )
+    ).toEqual({ kind: 'ready-strong' })
+  })
 })
