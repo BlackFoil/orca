@@ -19,13 +19,13 @@ export function refuseRemovalWithLiveChildren(worktreeIds: readonly string[] | u
   if (!Array.isArray(worktreeIds)) {
     throw new RuntimeClientError(
       'incompatible_runtime',
-      'The Orca host did not verify child worker activity. Update Orca on that host, or use --force to proceed.'
+      'The Orca host could not verify child worker activity. Check active workers and update Orca on that host if needed, or use --force to proceed.'
     )
   }
   if (worktreeIds.length) {
     throw new RuntimeClientError(
       'worktree_has_live_children',
-      `Removing this worktree would detach children with active workers (${worktreeIds.join(', ')}). Finish or stop their workers first, or pass --force to detach them.`
+      `Removing this worktree would detach children that may have active workers (${worktreeIds.join(', ')}). Finish or stop their workers first, or pass --force to detach them.`
     )
   }
 }

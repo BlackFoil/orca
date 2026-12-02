@@ -2,26 +2,81 @@ import { defineMethod, type RpcContext } from '../../core'
 import { WorktreeShow } from '../../../../../shared/rpc-contract/workspaces/worktree-params'
 import {
   folderIdOfSelector,
+  normalizeWorkspaceSessionKeyToWorkspaceId,
   workspaceKeyOfRow
 } from '../../../../../shared/workspace/identity/workspace-scope'
 import type { RuntimeWorktreeRecord } from '../../../../../shared/worktree/catalog/runtime-worktree-contracts'
 import { LOCAL_EXECUTION_HOST_ID } from '../../../../../shared/execution-host/execution-host'
+import type {
+  LiveWorkerLocation,
+  LiveWorkerWorktree
+} from '../../../orchestration/db/worker-dispatch/live-workers-by-worktree'
+import {
+  readAgentSessionRecordStore,
+  resolveLineageRunningSession
+} from '../../../orchestration/addressing/session-lineage/structured-session-lineage'
+
+function locateWorker(
+  runtime: RpcContext['runtime'],
+  worker: LiveWorkerWorktree
+): LiveWorkerLocation | null {
+  if (worker.worktreeId !== null) {
+    return worker
+  }
+  if (worker.assigneeSessionId) {
+    const session = resolveLineageRunningSession(
+      readAgentSessionRecordStore(),
+      worker.assigneeSessionId
+    )
+    if (session.kind !== 'unverifiable') {
+      const { location } = session.record
+      return {
+        worktreeId: normalizeWorkspaceSessionKeyToWorkspaceId(location.workspaceId),
+        hostId: location.executionHostId
+      }
+    }
+  }
+  const workspaceId =
+    (worker.assigneePaneKey && runtime.getTerminalWorktreeIdForPaneKey(worker.assigneePaneKey)) ||
+    (worker.assigneeHandle && runtime.getTerminalWorktreeIdForHandle(worker.assigneeHandle))
+  return workspaceId
+    ? {
+        worktreeId: normalizeWorkspaceSessionKeyToWorkspaceId(workspaceId),
+        hostId: worker.hostId
+      }
+    : null
+}
 
 async function liveChildWorktreeIds(
   { runtime, signal }: RpcContext,
   parent: Pick<RuntimeWorktreeRecord, 'id' | 'hostId' | 'childWorktreeIds'>
-): Promise<string[]> {
-  if (folderIdOfSelector(parent.id)) {
+): Promise<string[] | undefined> {
+  const isFolder = folderIdOfSelector(parent.id) !== undefined
+  if (!isFolder && parent.childWorktreeIds.length === 0) {
+    return []
+  }
+  const workers = await runtime.readLiveWorkerWorktrees(
+    isFolder ? undefined : parent.childWorktreeIds,
+    signal
+  )
+  const locations: LiveWorkerLocation[] = []
+  for (const worker of workers) {
+    const location = locateWorker(runtime, worker)
+    if (!location) {
+      return undefined
+    }
+    locations.push(location)
+  }
+  if (isFolder) {
     const store = runtime.requireStore()
-    const workers = await runtime.readLiveWorkerWorktrees(undefined, signal)
     const children = new Set<string>()
-    for (const { worktreeId, hostId } of workers) {
+    for (const { worktreeId, hostId } of locations) {
       const link = store.getWorkspaceLineage?.(workspaceKeyOfRow(worktreeId))
       if (link?.parentWorkspaceKey === parent.id) {
         const child = store.getWorktreeMeta(worktreeId)
         if (
           link.childInstanceId === child?.instanceId &&
-          (child?.hostId ?? LOCAL_EXECUTION_HOST_ID) === hostId
+          (hostId === null || (child?.hostId ?? LOCAL_EXECUTION_HOST_ID) === hostId)
         ) {
           children.add(worktreeId)
         }
@@ -29,12 +84,10 @@ async function liveChildWorktreeIds(
     }
     return [...children]
   }
-  if (parent.childWorktreeIds.length === 0) {
-    return []
-  }
-  const workers = await runtime.readLiveWorkerWorktrees(parent.childWorktreeIds, signal)
   const activeOnHost = new Set(
-    workers.filter(({ hostId }) => hostId === parent.hostId).map(({ worktreeId }) => worktreeId)
+    locations
+      .filter(({ hostId }) => hostId === null || hostId === parent.hostId)
+      .map(({ worktreeId }) => worktreeId)
   )
   return parent.childWorktreeIds.filter((id) => activeOnHost.has(id))
 }

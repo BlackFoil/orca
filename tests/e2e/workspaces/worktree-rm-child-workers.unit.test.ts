@@ -10,6 +10,7 @@ import { RuntimeClientError } from '../../../src/cli/runtime/connection/types'
 import { removeTree } from '../../../src/shared/file-write/windows-transient-lock-removal'
 import { hostWorktreeTarget } from '../../../src/shared/worktree/host-qualified-identity'
 import { composeWorktreeId } from '../../../src/shared/worktree/id'
+import { makePaneKey } from '../../../src/shared/workspace-layout/stable-pane-id'
 import {
   folderWorkspaceKey,
   worktreeWorkspaceKey
@@ -106,11 +107,17 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
       .prepare(`INSERT INTO worker_dispatches (dispatch_id, state, worktree_id)
       VALUES ('live', 'ready', ?), ('settled', 'succeeded', ?), ('other-host', 'ready', ?), ('folder-worker', 'ready', ?)`)
       .run(liveChild.id, settledChild.id, settledChild.id, folderChild.id)
-    db.db
-      .prepare(`INSERT INTO worker_terminal_resources
+    const stamp = db.db.prepare(`INSERT INTO worker_terminal_resources
       (id, origin_dispatch_id, owner_dispatch_id, terminal_handle, host_scope)
-      VALUES ('resource', 'other-host', 'other-host', 'term_remote', ?)`)
-      .run(JSON.stringify({ kind: 'ssh', targetId: 'other-host' }))
+      VALUES (?, ?, ?, ?, ?)`)
+    stamp.run(
+      'remote',
+      'other-host',
+      'other-host',
+      'term_remote',
+      '{"kind":"ssh","targetId":"other-host"}'
+    )
+    stamp.run('legacy', 'live', 'live', 'term_legacy', 'unrecognized-host')
     const provider = new LocalPtyProvider()
     const runtime = new OrcaRuntimeService(store, undefined, { getLocalProvider: () => provider })
     runtime.setOrchestrationDb(db)
@@ -137,8 +144,8 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
         authToken: 'test',
         method,
         params:
-          legacyHost && method === 'worktree.show' && request && typeof request === 'object'
-            ? { ...request, includeLiveChildWorkers: undefined }
+          legacyHost && request && typeof request === 'object'
+            ? { ...request, includeLiveChildWorkers: undefined, reportDetachedChildren: undefined }
             : request
       })
       if (!reply.ok) {
@@ -183,6 +190,43 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
     expect(existsSync(liveChild.path)).toBe(true)
     expect((await runtime.showManagedWorktree(`id:${liveChild.id}`)).parentWorktreeId).toBeNull()
 
+    const sshParent = {
+      ...(await runtime.showManagedWorktree(`id:${settledParent.id}`)),
+      hostId: 'ssh:admitted' as const
+    }
+    const startingTask = db.createTask({ runId: 'run_legacy_local', spec: 'SSH worker start' })
+    const starting = db.createStartingWorkerDispatch({
+      taskId: startingTask.id,
+      startOptions: { resolvedWorktreeId: settledChild.id },
+      creator: { kind: 'system' },
+      maxDepth: 1
+    })
+    const show = vi.spyOn(runtime, 'showManagedWorktree').mockResolvedValueOnce(sshParent)
+    await expect(remove(settledParent.id)).rejects.toMatchObject({
+      code: 'worktree_has_live_children',
+      message: expect.stringContaining(settledChild.id)
+    })
+    show.mockRestore()
+    db.failWorkerStart(starting.dispatch.id, 'agent_readiness', 'Fixture finished the start')
+
+    const injectedPane = makePaneKey('injected-tab', '22222222-2222-4222-8222-222222222222')
+    vi.spyOn(runtime, 'getTerminalWorktreeIdForPaneKey').mockImplementation((pane) =>
+      pane === injectedPane ? settledChild.id : null
+    )
+    const injectedTask = db.createTask({ runId: 'run_legacy_local', spec: 'Injected work' })
+    const injected = db.createDispatchContext({
+      taskId: injectedTask.id,
+      assigneeHandle: 'term_injected',
+      assigneePaneKey: injectedPane,
+      processIncarnation: 'injected-process',
+      creator: { kind: 'system' },
+      maxDepth: 1
+    })
+    await expect(remove(settledParent.id)).rejects.toMatchObject({
+      code: 'worktree_has_live_children',
+      message: expect.stringContaining(settledChild.id)
+    })
+    db.failDispatch(injected.id, 'Fixture finished the dispatch')
     await remove(settledParent.id)
     expect(existsSync(settledParent.path)).toBe(false)
     expect(existsSync(settledChild.path)).toBe(true)
@@ -197,6 +241,29 @@ it('refuses a live child, reports explicit detachment, and accepts a settled chi
       result: { removed: true, detachedChildWorktreeIds: [folderChild.id] }
     })
     expect(existsSync(folderPath)).toBe(true)
+    expect(store.getWorkspaceLineage(folderChildKey)).toBeUndefined()
+
+    const legacyFolder = store.createFolderWorkspace({ projectGroupId: group.id, folderPath })
+    const legacyFolderKey = folderWorkspaceKey(legacyFolder.id)
+    store.setFolderParentLineage(hostWorktreeTarget({ id: folderChild.id, hostId: 'local' }), {
+      childWorkspaceKey: folderChildKey,
+      childInstanceId: folderChild.name,
+      parentWorkspaceKey: legacyFolderKey,
+      parentInstanceId: legacyFolder.id,
+      origin: 'cli',
+      capture: { source: 'explicit-cli-flag', confidence: 'explicit' },
+      createdAt: 1
+    })
+    legacyHost = true
+    await expect(remove(legacyFolderKey)).rejects.toMatchObject({ code: 'incompatible_runtime' })
+    expect(store.getWorkspaceLineage(folderChildKey)?.parentWorkspaceKey).toBe(legacyFolderKey)
+    await remove(legacyFolderKey, true)
+    const legacyReceipt = JSON.parse(output.mock.lastCall?.[0]).result
+    expect(legacyReceipt).toMatchObject({
+      removed: true,
+      warning: expect.stringContaining('did not report which children were detached')
+    })
+    expect(legacyReceipt.detachedChildWorktreeIds).toBeUndefined()
     expect(store.getWorkspaceLineage(folderChildKey)).toBeUndefined()
   } finally {
     db.close()

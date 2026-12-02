@@ -207,12 +207,19 @@ async function removeFolderWorkspace(
   if (!removal.result.deleted) {
     throw folderGone(folderId)
   }
+  const detachedChildren = removal.result.detachedChildWorktreeIds
   return {
     ...removal,
     result: {
       removed: true,
-      ...(force && removal.result.detachedChildWorktreeIds?.length
-        ? { detachedChildWorktreeIds: removal.result.detachedChildWorktreeIds }
+      ...(force && Array.isArray(detachedChildren) && detachedChildren.length
+        ? { detachedChildWorktreeIds: detachedChildren }
+        : {}),
+      ...(force && !Array.isArray(detachedChildren)
+        ? {
+            warning:
+              'The host did not report which children were detached. Inspect the remaining workspaces and update Orca on that host for detachment reports.'
+          }
         : {}),
       ...(removal.result.archiveHookOverride
         ? { archiveHookOverride: removal.result.archiveHookOverride }
