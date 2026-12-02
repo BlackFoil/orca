@@ -187,9 +187,9 @@ async function deleteCheckedWorkspace(
       runtime,
       selector,
       workspace.ref.executionHostId,
-      {},
-      (removal) =>
-        runtime.removeManagedWorktree(selector, { ...removal, waitForBackgroundRemoval: true })
+      // Cleanup reports the outcome, so it must never share an acceptance-only reply.
+      { waitForBackgroundRemoval: true },
+      (removal) => runtime.removeManagedWorktree(selector, removal)
     )
     return {
       outcome: 'removed',
