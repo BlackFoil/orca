@@ -217,7 +217,7 @@ function diagnosticsOf(error: unknown): unknown[] {
 const outageAnswer = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
   agent.fail(frame, -32603, 'Internal error', { errorName: 'ServerUnavailable' })
 
-describe('the Antigravity reopen breaker (T1)', () => {
+describe('the Antigravity reopen breaker', () => {
   it("counts the agent's own exit while reopening, marks the failure and rethrows it", async () => {
     const run = await openWithBreaker({ resume: (_frame, _agent, connection) => connection.exit() })
     expect(run.error).toBeInstanceOf(AcpAgentExitedError)
@@ -345,7 +345,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(run.actions).toEqual(['skip-reopen'])
   })
 
-  // T6(a)/(a′): a relay that lost the outcome while reopening proves nothing about the saved session.
+  // A relay that lost the outcome while reopening proves nothing about the saved session.
   for (const stamped of [true, false]) {
     it(`never counts a reopen whose relay lost the outcome (${stamped ? 'stamped on the error' : 'exit status only'})`, async () => {
       const run = await openWithBreaker({
@@ -363,7 +363,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     })
   }
 
-  it('tags a replacement whose exit status alone records the lost outcome (T6(b′))', async () => {
+  it('tags a replacement whose exit status alone records the lost outcome', async () => {
     const run = await openWithBreaker({
       prior: 'timeout',
       newSession: (_frame, _agent, child) => {
@@ -387,7 +387,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(run.actions).toEqual(['skip-reopen'])
   })
 
-  it('never replaces in place once the agent ended with its outage answer (C1-A)', async () => {
+  it('never replaces in place once the agent ended with its outage answer', async () => {
     const run = await openWithBreaker({
       prior: 'outage',
       resume: (frame, agent) => outageAnswer(agent, frame),
@@ -401,7 +401,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(savedSessionReopenFailed(run.error)).toBe(true)
   })
 
-  it('never probes another folder on a connection whose agent ended (C1-E)', async () => {
+  it('never probes another folder on a connection whose agent ended', async () => {
     const run = await openWithBreaker({
       spec: inOtherFolderSpec,
       resume: (frame, agent) => outageAnswer(agent, frame),
@@ -412,7 +412,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(run.entry).toMatchObject({ cause: 'outage', count: 1 })
   })
 
-  it('counts nothing when the journal closes while reopening (T6(c))', async () => {
+  it('counts nothing when the journal closes while reopening', async () => {
     const run = await openWithBreaker({
       resume: (_frame, _agent, connection, child) => {
         child.journalClosed = { reason: 'closed' }
@@ -425,7 +425,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(run.actions).toEqual([])
   })
 
-  it('never tags a replacement failure once the journal closed (T6(c))', async () => {
+  it('never tags a replacement failure once the journal closed', async () => {
     const run = await openWithBreaker({
       prior: 'timeout',
       newSession: (frame, agent, child) => {
@@ -439,7 +439,7 @@ describe('the Antigravity reopen breaker (T1)', () => {
     expect(run.actions).toEqual(['skip-reopen'])
   })
 
-  describe("the shared folder probe's own failures (C1-B, T1(k), H4)", () => {
+  describe("the shared folder probe's own failures", () => {
     const reopenRefused = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
       agent.fail(frame, -32603, 'reopen refused', {
         errorName: 'ServerUnavailable',

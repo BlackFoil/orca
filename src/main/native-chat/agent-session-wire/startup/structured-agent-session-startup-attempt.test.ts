@@ -58,7 +58,7 @@ function attempts(options: { ending?: boolean; ceilingMs?: number } = {}) {
   }
 }
 
-describe('a start that came up in this process (T5)', () => {
+describe('a start that came up in this process', () => {
   it('is noted once it settles ready, independent of measurement', async () => {
     const { tracker, ended, cameUp } = attempts()
     tracker.published(SESSION, 'attempt-1', { ...CHILD, phase: 'starting' })
@@ -93,7 +93,7 @@ describe('a start that came up in this process (T5)', () => {
   })
 })
 
-describe('the exit grace while the host still settles the start (H2)', () => {
+describe('the exit grace while the host still settles the start', () => {
   it('lets a recorded ending answer the grace, so only the ceiling still bounds the start', () => {
     const { tracker, breaches, expiries, advance, exit } = attempts({
       ending: true,

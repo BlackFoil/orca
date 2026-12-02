@@ -280,7 +280,7 @@ it.each([
   expect(mailCount(database)).toBe(1)
 })
 
-it('rests after its bounded 30 s teardown wait and clears that one timer (T4(gâ€²))', async () => {
+it('rests after its bounded 30 s teardown wait and clears that one timer', async () => {
   const { database, dispatchId } = readyWorker()
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
@@ -301,7 +301,7 @@ it('rests after its bounded 30 s teardown wait and clears that one timer (T4(gâ€
   expect(mailCount(database)).toBe(1)
 })
 
-it('never waits on the teardown of an ineligible failure (T2(j))', async () => {
+it('never waits on the teardown of an ineligible failure', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     const setTimer = vi.spyOn(globalThis, 'setTimeout')

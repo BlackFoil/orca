@@ -68,7 +68,7 @@ const exitOnResume: Script = (agent, child, host) =>
   })
 
 describe(
-  'an Antigravity chat whose saved session fails to reopen (T4)',
+  'an Antigravity chat whose saved session fails to reopen',
   // Each case drives a real host through a restart and two agent starts; waits share WAIT's bound.
   { timeout: 30_000 },
   () => {
@@ -124,7 +124,7 @@ describe(
       expect(chat.actions()).toEqual(['counted', 'skip-reopen', 'replacement-failed'])
       expect(await chat.rig.submission(sent.id)).toMatchObject({ dispatchState: 'rejected' })
       expect(chat.rig.host.cameUpThisProcess(SESSION)).toBe(false)
-      // T6(b+): the reopen's own exit stays retryable; the replacement's failure ends the flight.
+      // The reopen's own exit stays retryable; the replacement's failure ends the flight.
       const opens = chat.logs.filter(({ fields }) => fields.scope === 'provider-open-failed')
       expect(opens.map(({ fields }) => [fields.failure, fields.retry])).toEqual([
         ['providerStartFailed', 'safe'],
@@ -132,7 +132,7 @@ describe(
       ])
     })
 
-    it("keeps each source's secret out of the breaker's log and redacted in Details and spans (T4(e), G8)", async () => {
+    it("keeps each source's secret out of the breaker's log and redacted in Details and spans", async () => {
       // `ghp_` and 36 alphanumerics, which the redactor names a GitHub token; one per source.
       const token = (source: string) => `ghp_${source}${'7f3a'.repeat(9)}`.slice(0, 40)
       // Each source's nonsecret words, beside its token, show which source a text kept.
@@ -224,7 +224,7 @@ describe(
 )
 
 describe(
-  'an agent that ends while its start settles unheld turns (T5(j), G1, H2, H5)',
+  'an agent that ends while its start settles unheld turns',
   // Each case drives a real host through a restart and a held start; waits share WAIT's bound.
   { timeout: 30_000 },
   () => {

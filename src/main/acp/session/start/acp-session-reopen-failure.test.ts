@@ -72,7 +72,7 @@ function callerInput(
   }
 }
 
-describe('a caller-ended reopen (H1)', () => {
+describe('a caller-ended reopen', () => {
   it('reads a fresh connection whose kept session is null or absent as not caller-ended', () => {
     expect(acpCallerEnded(outage(), callerInput({ kept: null }))).toBe(false)
     expect(acpCallerEnded(outage(), callerInput({ kept: undefined }))).toBe(false)
@@ -179,7 +179,7 @@ describe('the reopen failure store', () => {
     expect(failures.read('k')).toBeUndefined()
   })
 
-  it('logs a replacement with the entry its start read, even once the window closed (C1-F)', () => {
+  it('logs a replacement with the entry its start read, even once the window closed', () => {
     let now = 0
     const failures = createAcpReopenFailures(() => now)
     const logs: Record<string, unknown>[] = []
@@ -227,7 +227,7 @@ describe("the adapter's reopen failures", () => {
   })
 })
 
-describe('the saved-session reopen mark (G3)', () => {
+describe('the saved-session reopen mark', () => {
   it('is found through a verdict and an aggregate, and removed from every link', () => {
     const raw = withSavedSessionReopenFailure(new Error('resume failed'))
     const verdict = new AgentSessionStartFailure(raw, 'never')
@@ -241,7 +241,7 @@ describe('the saved-session reopen mark (G3)', () => {
     expect(savedSessionReopenFailed(raw)).toBe(false)
   })
 
-  it('is distinct from the replacement tag (H3)', () => {
+  it('is distinct from the replacement tag', () => {
     const tagged = markAcpReplacementFailure(new Error('session/new failed'))
     expect(acpReplacementFailed(tagged)).toBe(true)
     expect(savedSessionReopenFailed(tagged)).toBe(false)
@@ -301,7 +301,7 @@ function verdictOf(value: unknown): AgentSessionStartFailure {
 }
 
 describe('the start seam for a breaker replacement', () => {
-  it("throws the same 'never' verdict for a reused session ID, tag and mark intact (T3(l))", async () => {
+  it("throws the same 'never' verdict for a reused session ID, tag and mark intact", async () => {
     let reuse: unknown
     try {
       acpVerifyReplacementSession({ replacedBackend: false }, 'old', 'old', {
@@ -359,7 +359,7 @@ describe('the start seam for a breaker replacement', () => {
     return reuse
   }
 
-  it('keeps a precomputed reuse verdict whose exit kept its outcome (H3 control)', async () => {
+  it('keeps a precomputed reuse verdict whose exit kept its outcome', async () => {
     const reuse = reuseVerdict()
     markAcpReplacementFailure(reuse)
     withSavedSessionReopenFailure(reuse)
@@ -368,7 +368,7 @@ describe('the start seam for a breaker replacement', () => {
     expect(savedSessionReopenFailed(verdict)).toBe(true)
   })
 
-  it('ends a precomputed reuse verdict whose relay lost the outcome as hostFault, no marks (H3)', async () => {
+  it('ends a precomputed reuse verdict whose relay lost the outcome as hostFault, no marks', async () => {
     // The error's own stamp alone, then the connection's lost exit alone.
     for (const stamped of [true, false]) {
       const reuse = reuseVerdict()
@@ -386,7 +386,7 @@ describe('the start seam for a breaker replacement', () => {
     }
   })
 
-  it("keeps a closed journal's end as its verdict and strips any mark (T6(c))", async () => {
+  it("keeps a closed journal's end as its verdict and strips any mark", async () => {
     const exited = withSavedSessionReopenFailure(new AcpAgentExitedError('agy exited'))
     markAcpReplacementFailure(exited)
     const verdict = verdictOf(await failingStart(exited, { exited: true }, { journalClosed: {} }))

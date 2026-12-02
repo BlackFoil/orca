@@ -69,7 +69,7 @@ const notRestoredRows = (items: Awaited<ReturnType<typeof timeline>>) =>
   items.filter(({ itemId }) => itemId.includes('session-not-restored'))
 
 describe(
-  'an Antigravity chat whose saved session stays unavailable (T4(a), T4(b))',
+  'an Antigravity chat whose saved session stays unavailable',
   // Drives a real host through a restart and several agent starts; waits share WAIT's bound.
   { timeout: 30_000 },
   () => {
@@ -117,7 +117,7 @@ describe(
 )
 
 // Drives a real host through a restart and several agent starts; waits share WAIT's bound.
-describe('a replacement whose link fails to commit (T4(d))', { timeout: 30_000 }, () => {
+describe('a replacement whose link fails to commit', { timeout: 30_000 }, () => {
   it('rejects that send, then replaces again on the resend and still tells the chat once', async () => {
     const exitOnResume: Script = (agent, child) =>
       agent.on('session/resume', () => child.exit({ code: 1, signal: null, processless: false }))
@@ -217,7 +217,7 @@ describe('an operation flight a send joins', { timeout: 30_000 }, () => {
   })
 })
 
-describe("a direct attach's child that ends while a send waits on it (W2 then W4)", () => {
+describe("a direct attach's child that ends while a send waits on it", () => {
   it('settles the send once, by the open failure, and the hand-over writes nothing more', async () => {
     const exits: (() => void)[] = []
     const exitHeld: Script = (agent, child) =>
@@ -268,7 +268,7 @@ describe("a direct attach's child that ends while a send waits on it (W2 then W4
     exited = true
     exits[0]?.()
     await vi.waitFor(() => expect(writes).toHaveLength(2), WAIT)
-    // The open failure's write (W2) won; the hand-over's (W4) of the same start bound nothing.
+    // The open failure's write won; the hand-over's write for the same start bound nothing.
     expect(writes.map(({ bound }) => bound)).toEqual([true, false])
     expect(new Set(writes.map(({ startKey }) => startKey)).size).toBe(1)
     expect(

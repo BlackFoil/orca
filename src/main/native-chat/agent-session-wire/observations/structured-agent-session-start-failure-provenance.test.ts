@@ -55,7 +55,7 @@ async function queuedSend() {
   return { journal, clientMessageId, fence, commits, fail, failures }
 }
 
-it("binds the commit that wrote the start's row and rejected its send, and forwards it (T2(e+))", async () => {
+it("binds the commit that wrote the start's row and rejected its send, and forwards it", async () => {
   const { journal, clientMessageId, fence, commits, fail, failures } = await queuedSend()
   await fail(`start-${randomUUID()}`, fence)
   const provenance = startFailureProvenanceOf(commits[0])
@@ -66,7 +66,7 @@ it("binds the commit that wrote the start's row and rejected its send, and forwa
   expect(refused?.id).toBe(provenance?.requestId)
 })
 
-it('binds nothing for a write that settled nothing (T2(e))', async () => {
+it('binds nothing for a write that settled nothing', async () => {
   const { fence, commits, fail } = await queuedSend()
   const startKey = `start-${randomUUID()}`
   await fail(startKey, fence)
@@ -82,7 +82,7 @@ it('binds nothing without reopen evidence, even on a winning write', async () =>
   expect(failures.find((failure) => failure.kind === 'refused-send')?.startFailure).toBeUndefined()
 })
 
-it('binds nothing at a stale fence and leaves the send queued (T2(e′))', async () => {
+it('binds nothing at a stale fence and leaves the send queued', async () => {
   const { journal, clientMessageId, fence, commits, fail } = await queuedSend()
   // A newer owner's row-only write raises the journal's fence past this writer's.
   await journal.settleStartFailure({
@@ -94,12 +94,12 @@ it('binds nothing at a stale fence and leaves the send queued (T2(e′))', async
   await expect(fail(`stale-fence-start-${randomUUID()}`, fence)).rejects.toThrow()
   expect(commits).toEqual([])
   expect((await journal.reads.submission(clientMessageId))?.dispatchState).toBe('pending')
-  // The identical call at the current fence binds: the fence alone decided (T2(e′+)).
+  // The identical call at the current fence binds: the fence alone decided.
   await fail(`stale-fence-start-${randomUUID()}`, fence + 1)
   expect(startFailureProvenanceOf(commits.at(-1))).toMatchObject({ fence: fence + 1 })
 })
 
-it("isolates the journal's write from a hook that throws (T2(i))", async () => {
+it("isolates the journal's write from a hook that throws", async () => {
   const { journal, clientMessageId, fence } = await queuedSend()
   let called = 0
   await expect(

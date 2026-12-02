@@ -66,13 +66,13 @@ async function handOverAfterAEnded(
   return writes
 }
 
-it("binds the reopen evidence when A's own end is all the session holds (T4(h1))", async () => {
+it("binds the reopen evidence when A's own end is all the session holds", async () => {
   const writes = await handOverAfterAEnded(null)
   expect(writes).toHaveLength(1)
   expect(writes[0]?.hooked).toBe(true)
 })
 
-it('rejects the send as before, with no evidence, once a newer child B is indexed (T4(h2))', async () => {
+it('rejects the send as before, with no evidence, once a newer child B is indexed', async () => {
   const [control] = await handOverAfterAEnded(null)
   const writes = await handOverAfterAEnded(B)
   expect(writes).toHaveLength(1)
@@ -81,7 +81,7 @@ it('rejects the send as before, with no evidence, once a newer child B is indexe
   expect(writes[0]?.input).toEqual(control?.input)
 })
 
-it("wins the commit for a send no open failure or queued start settled, and binds A's start (W4)", async () => {
+it("wins the commit for a send no open failure or queued start settled, and binds A's start", async () => {
   const failures: StructuredAgentSessionRequestFailure[] = []
   rig = await createQueuedMessageTestRig({
     starting: true,
@@ -91,7 +91,7 @@ it("wins the commit for a send no open failure or queued start settled, and bind
   const journal = (await rig.host.conversation(HOST_TEST_SESSION)).journal
   const [{ clientMessageId }] = await journal.reads.sendFingerprints()
   const fence = rig.store.getRecord(HOST_TEST_SESSION)!.lease.runtimeFence
-  // Neither W2 nor W3 wrote for this send: it is still pending.
+  // Neither an open failure nor a queued start wrote for this send: it is still pending.
   expect((await journal.reads.submission(clientMessageId))?.dispatchState).toBe('pending')
   const commits: JournalWriterCommit[] = []
   const observed = {

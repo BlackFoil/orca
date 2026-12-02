@@ -283,7 +283,7 @@ async function stillWaiting(work: Promise<unknown>): Promise<boolean> {
   return !settled
 }
 
-it("settles its worker once, only after the failed start's held close releases its owner (T4(g))", async () => {
+it("settles its worker once, only after the failed start's held close releases its owner", async () => {
   const { chat, database, dispatchId, escalation, escalations, release } =
     await attachedWorkerChat()
   expect(await stillWaiting(escalation)).toBe(true)
@@ -303,7 +303,7 @@ it("settles its worker once, only after the failed start's held close releases i
   expect(mailCount(database)).toBe(1)
 })
 
-it('rests its worker when the held close outlasts the 30 s teardown wait (T4(g′))', async () => {
+it('rests its worker when the held close outlasts the 30 s teardown wait', async () => {
   const { chat, database, dispatchId, escalation, escalations, release, teardownWaits } =
     await attachedWorkerChat(undefined, { expireTeardownWait: true })
   await escalation
