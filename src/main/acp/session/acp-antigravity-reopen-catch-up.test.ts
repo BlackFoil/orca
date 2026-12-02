@@ -1,3 +1,4 @@
+import type * as TimersPromises from 'node:timers/promises'
 import { claimOperationStart } from '../../native-chat/agent-session-wire/startup/structured-agent-session-agent-start'
 import { homedir } from 'node:os'
 import { antigravityHostAccountHome } from '../../antigravity/antigravity-host-acp'
@@ -14,11 +15,29 @@ import {
   antigravityChat as openChat,
   promptTexts,
   type AntigravityChat,
-  type AntigravityRigScript as Script
+  type AntigravityRigScript as Script,
+  watchReadinessWaits
 } from './testing/acp-antigravity-chat-rig.test-fixture'
 
+// The reopen request's 250/500 ms retry backoffs and the start flight's 100 ms-doubling attempt
+// backoff elapse at once; every other timer keeps its real delay.
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const actual: typeof TimersPromises = await importOriginal()
+  const backoffs = new Set([100, 200, 250, 400, 500, 800])
+  return {
+    ...actual,
+    setTimeout: <T>(ms?: number, value?: T, options?: { signal?: AbortSignal }) =>
+      ms !== undefined && backoffs.has(ms)
+        ? actual.setTimeout(0, value, options)
+        : actual.setTimeout(ms, value, options)
+  }
+})
+
 let cleanup = async () => {}
+/** Deferred agent answers and writes a test held; cleanup releases them even after a failed check. */
+let releases: (() => void)[] = []
 afterEach(async () => {
+  releases.splice(0).forEach((release) => release())
   await cleanup()
   cleanup = async () => {}
 })
@@ -141,8 +160,13 @@ describe('an operation flight a send joins', { timeout: 30_000 }, () => {
     // The operation's start holds its first reopen until the send has joined it.
     const heldOutage: Script = (agent) => {
       agent.on('session/resume', (frame) => {
-        const fail = () =>
-          agent.fail(frame, -32603, 'Internal error', { errorName: 'ServerUnavailable' })
+        let failed = false
+        const fail = () => {
+          if (!failed) {
+            failed = true
+            agent.fail(frame, -32603, 'Internal error', { errorName: 'ServerUnavailable' })
+          }
+        }
         if (held.length === 0) {
           held.push(fail)
         } else {
@@ -160,8 +184,24 @@ describe('an operation flight a send joins', { timeout: 30_000 }, () => {
     // The host's own attach context, the one its operation mutations claim a start with.
     const claim = await claimOperationStart(chat.rig.host['attachContext'](), chat.sessionId)
     await vi.waitFor(() => expect(held).toHaveLength(1), WAIT)
+    releases.push(() => held[0]?.())
+    const { startFlights } = chat.rig.host.collaboratorsForTests().runtimeState
+    const operation = startFlights.get(chat.sessionId)
+    expect(operation).toBeDefined()
+    // Every flight the host's start claims look up from here on.
+    const lookedUp: unknown[] = []
+    const get = startFlights.get.bind(startFlights)
+    startFlights.get = (sessionId) => {
+      const flight = get(sessionId)
+      lookedUp.push(flight)
+      return flight
+    }
     const joined = chat.rig.send('First')
     expect(await joined.result).toMatchObject({ ok: true })
+    // The send's start claim found the operation's own flight, and no other flight began.
+    await vi.waitFor(() => expect(lookedUp).toContain(operation), WAIT)
+    expect(get(chat.sessionId)).toBe(operation)
+    expect(chat.agents).toHaveLength(2)
     expect((await chat.rig.submission(joined.id))?.dispatchState).toBe('pending')
     held[0]?.()
     // The operation's own start proved the reopen failed, but it was started for no send.
@@ -215,8 +255,17 @@ describe("a direct attach's child that ends while a send waits on it (W2 then W4
     )
     expect(attached).toMatchObject({ ok: true })
     await vi.waitFor(() => expect(exits).toHaveLength(1), WAIT)
-    const sent = chat.rig.send('Continue')
-    expect(await sent.result).toMatchObject({ ok: true })
+    let exited = false
+    releases.push(() => exited || exits[0]?.())
+    const waits = watchReadinessWaits(chat)
+    const attachChild = chat.rig.host.collaboratorsForTests().sessions.get(chat.sessionId)?.child
+    expect(attachChild?.phase).toBe('starting')
+    const current = chat.rig.store.getRecord(chat.sessionId)!.lease.runtimeFence
+    const sent = chat.rig.send('Continue', undefined, { fence: current })
+    expect(await sent.result).toMatchObject({ ok: true, fence: current })
+    // The send's delivery waits on the attach's own child before that child ends.
+    await vi.waitFor(() => expect(waits).toContain(attachChild?.generation), WAIT)
+    exited = true
     exits[0]?.()
     await vi.waitFor(() => expect(writes).toHaveLength(2), WAIT)
     // The open failure's write (W2) won; the hand-over's (W4) of the same start bound nothing.

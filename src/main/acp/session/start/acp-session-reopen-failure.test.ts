@@ -254,7 +254,7 @@ describe('the saved-session reopen mark (G3)', () => {
 /** One indexed child whose open fails with `error`. */
 function failingStart(
   error: unknown,
-  connection: { exited?: boolean; outcomeLost?: true } = {},
+  connection: { exited?: boolean; outcomeLost?: boolean } = {},
   child: { closeRequested?: boolean; journalClosed?: unknown } = {}
 ) {
   const fake = {
@@ -271,7 +271,7 @@ function failingStart(
             code: 1,
             signal: null,
             processless: false,
-            ...(connection.outcomeLost ? { outcomeLost: true } : {})
+            ...(connection.outcomeLost === undefined ? {} : { outcomeLost: connection.outcomeLost })
           }
         : null,
       stderrTail: () => ''
@@ -330,36 +330,54 @@ describe('the start seam for a breaker replacement', () => {
   })
 
   it("ends a tagged failure whose relay lost the outcome as hostFault, 'never', with no marks", async () => {
+    // Either source alone: the error's own stamp with a recorded, not-lost exit, or the
+    // connection's lost exit with an unstamped error.
     for (const stamped of [true, false]) {
       const exited = new AcpAgentExitedError('agy exited')
       if (stamped) {
         withLostProviderOutcome(exited, { outcomeLost: true })
       }
       markAcpReplacementFailure(exited)
-      const verdict = verdictOf(await failingStart(exited, { exited: true, outcomeLost: true }))
+      const verdict = verdictOf(await failingStart(exited, { exited: true, outcomeLost: !stamped }))
       expect(verdict.retry).toBe('never')
       expect(verdict.fact.kind).toBe('hostFault')
       expect(savedSessionReopenFailed(verdict)).toBe(false)
     }
   })
 
+  /** A breaker replacement's reused-session verdict, tagged and marked as the start throws it. */
+  const reuseVerdict = (): unknown => {
+    let reuse: unknown
+    try {
+      acpVerifyReplacementSession({ replacedBackend: false }, 'old', 'old', {
+        replaces: { reason: 'x' }
+      })
+    } catch (error) {
+      reuse = error
+    }
+    expect(reuse).toBeInstanceOf(AgentSessionStartFailure)
+    return reuse
+  }
+
+  it('keeps a precomputed reuse verdict whose exit kept its outcome (H3 control)', async () => {
+    const reuse = reuseVerdict()
+    markAcpReplacementFailure(reuse)
+    withSavedSessionReopenFailure(reuse)
+    const verdict = verdictOf(await failingStart(reuse, { exited: true, outcomeLost: false }))
+    expect(verdict).toBe(reuse)
+    expect(savedSessionReopenFailed(verdict)).toBe(true)
+  })
+
   it('ends a precomputed reuse verdict whose relay lost the outcome as hostFault, no marks (H3)', async () => {
+    // The error's own stamp alone, then the connection's lost exit alone.
     for (const stamped of [true, false]) {
-      let reuse: unknown
-      try {
-        acpVerifyReplacementSession({ replacedBackend: false }, 'old', 'old', {
-          replaces: { reason: 'x' }
-        })
-      } catch (error) {
-        reuse = error
-      }
-      expect(reuse).toBeInstanceOf(AgentSessionStartFailure)
+      const reuse = reuseVerdict()
       if (stamped && reuse instanceof Error) {
         withLostProviderOutcome(reuse, { outcomeLost: true })
       }
       markAcpReplacementFailure(reuse)
       withSavedSessionReopenFailure(reuse)
-      const verdict = verdictOf(await failingStart(reuse, { exited: true, outcomeLost: true }))
+      const verdict = verdictOf(await failingStart(reuse, { exited: true, outcomeLost: !stamped }))
       expect(verdict).not.toBe(reuse)
       expect(verdict.retry).toBe('never')
       expect(verdict.fact.kind).toBe('hostFault')

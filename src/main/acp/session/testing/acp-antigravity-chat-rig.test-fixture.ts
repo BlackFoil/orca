@@ -42,8 +42,9 @@ const models = {
   availableModels: [{ modelId: 'gemini-4-carbon', name: 'Gemini' }]
 }
 
-/** A loaded host stretches the real host's serialized writes; every wait shares one bound. */
-export const ANTIGRAVITY_RIG_WAIT = { timeout: 10_000 }
+/** A bound on condition waits, never a sleep: backoffs and startup deadlines are test-driven, so
+ *  only a loaded host's serialized writes stretch them. */
+export const ANTIGRAVITY_RIG_WAIT = { timeout: 5_000 }
 
 export type AntigravityRigScript = (
   agent: AcpScriptedAgent,
@@ -53,9 +54,11 @@ export type AntigravityRigScript = (
 
 export type AntigravityChat = Awaited<ReturnType<typeof antigravityChat>>
 
-/** Answers a prompt with `text`, then ends the turn. */
-export function answerPrompts(agent: AcpScriptedAgent, text: string): void {
+/** Answers each prompt with the next of `texts` (the last repeats), then ends the turn. */
+export function answerPrompts(agent: AcpScriptedAgent, ...texts: [string, ...string[]]): void {
+  let answered = 0
   agent.on('session/prompt', (frame) => {
+    const text = texts[Math.min(answered++, texts.length - 1)]
     const params = frame.params
     agent.notify('session/update', {
       sessionId:
@@ -157,7 +160,8 @@ export async function antigravityChat(options: {
         ? undefined
         : (options.scripts[agents.length - 1] ?? options.scripts.at(-1))
       if (first) {
-        answerPrompts(agent, options.earlierTurns?.[0]?.answer ?? 'done')
+        const [answer = 'done', ...later] = (options.earlierTurns ?? []).map(({ answer }) => answer)
+        answerPrompts(agent, answer, ...later)
       }
       agents.push(agent)
       children.push(child)
@@ -210,6 +214,11 @@ export async function antigravityChat(options: {
       async () => expect((await opened.submission(sent.id))?.dispatchState).toBe('accepted'),
       ANTIGRAVITY_RIG_WAIT
     )
+    // The turn's answer is in the chat's history before anything ends its agent.
+    await vi.waitFor(async () => {
+      const page = await opened.host.history({ sessionId, direction: 'tail' })
+      expect(page.ok && JSON.stringify(page.page.items)).toContain(turn.answer)
+    }, ANTIGRAVITY_RIG_WAIT)
   }
   // The attach's child exits on its own while idle, so the next send starts a fresh flight.
   children[0]!.exit({ code: 0, signal: null, processless: false })
@@ -225,4 +234,42 @@ export async function antigravityChat(options: {
       .filter(({ fields }) => fields.scope === 'acp-reopen-recovery')
       .map(({ fields }) => fields.action)
   return { sessionId, rig: opened, router, agents, children, logs, failures, actions, dispose }
+}
+
+/** The readiness waits the host's delivery entered, by the awaited child's generation. */
+export function watchReadinessWaits(chat: AntigravityChat): (string | null)[] {
+  const waits: (string | null)[] = []
+  const { startupAttempts } = chat.rig.host.collaboratorsForTests().runtimeState
+  const readiness = startupAttempts.readiness.bind(startupAttempts)
+  startupAttempts.readiness = (sessionId, child) => {
+    const ready = readiness(sessionId, child)
+    if (!ready) {
+      return null
+    }
+    return {
+      wait: (budgetMs) => {
+        waits.push(child.generation)
+        return ready.wait(budgetMs)
+      }
+    }
+  }
+  return waits
+}
+
+/** Puts the host's startup tracker on a test clock, from before the start under test registers.
+ *  `advance` moves that clock and runs the subject start's own due check at once, so neither the
+ *  exit grace nor the ceiling waits on wall time; real timers it armed only re-check and re-arm. */
+export function controlStartupClock(chat: AntigravityChat): { advance: (ms: number) => void } {
+  const { startupAttempts } = chat.rig.host.collaboratorsForTests().runtimeState
+  let now = 1_000_000
+  Object.defineProperty(startupAttempts, 'now', { value: () => now })
+  return {
+    advance: (ms) => {
+      now += ms
+      const tracked = startupAttempts['open'].get(chat.sessionId)
+      if (tracked) {
+        startupAttempts['check'](chat.sessionId, tracked)
+      }
+    }
+  }
 }

@@ -1,18 +1,40 @@
+import type * as TimersPromises from 'node:timers/promises'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { HOST_TEST_SESSION as SESSION } from '../../native-chat/agent-session-wire/host/testing/structured-agent-session-host-test-data.test-fixture'
-import { STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS } from '../../native-chat/agent-session-wire/startup/structured-agent-session-startup-attempt-contract'
+import {
+  STRUCTURED_AGENT_SESSION_STARTUP_CEILING_MS,
+  STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS
+} from '../../native-chat/agent-session-wire/startup/structured-agent-session-startup-attempt-contract'
 import { setActiveSink } from '../../observability/tracer'
 import {
   ANTIGRAVITY_RIG_WAIT as WAIT,
   agentMethods as methods,
   antigravityChat as openChat,
+  controlStartupClock,
   type AntigravityRigScript as Script
 } from './testing/acp-antigravity-chat-rig.test-fixture'
 
+// The reopen request's 250/500 ms retry backoffs and the start flight's 100 ms-doubling attempt
+// backoff elapse at once; every other timer keeps its real delay.
+vi.mock('node:timers/promises', async (importOriginal) => {
+  const actual: typeof TimersPromises = await importOriginal()
+  const backoffs = new Set([100, 200, 250, 400, 500, 800])
+  return {
+    ...actual,
+    setTimeout: <T>(ms?: number, value?: T, options?: { signal?: AbortSignal }) =>
+      ms !== undefined && backoffs.has(ms)
+        ? actual.setTimeout(0, value, options)
+        : actual.setTimeout(ms, value, options)
+  }
+})
+
 let cleanup = async () => {}
+/** Writes a test held; cleanup releases them even after a failed check. */
+let releases: (() => void)[] = []
 afterEach(async () => {
   vi.useRealTimers()
   setActiveSink(null)
+  releases.splice(0).forEach((release) => release())
   await cleanup()
   cleanup = async () => {}
 })
@@ -51,9 +73,20 @@ describe(
   { timeout: 30_000 },
   () => {
     it("retries in the same flight without the reopen once the agent's own exit is counted", async () => {
-      const chat = await antigravityChat({ scripts: [exitOnResume, () => {}] })
+      const startedFor: (string | undefined)[] = []
+      const recordingExit: Script = (agent, child, host) =>
+        agent.on('session/resume', () => {
+          startedFor.push(host().collaboratorsForTests().sessions.get(SESSION)?.child?.startedFor)
+          expect(host().collaboratorsForTests().runtimeState.startFlights.has(SESSION)).toBe(true)
+          child.exit({ code: 1, signal: null, processless: false })
+        })
+      const chat = await antigravityChat({ scripts: [recordingExit, () => {}] })
       const sent = chat.rig.send('Continue')
-      expect(await sent.result).toMatchObject({ ok: true })
+      const admitted = await sent.result
+      expect(admitted).toMatchObject({ ok: true })
+      // The flight's own child was started for exactly the send the host admitted.
+      const clientMessageId = admitted.ok ? admitted.value.clientMessageId : undefined
+      expect(clientMessageId).toEqual(expect.any(String))
       await vi.waitFor(() => expect(methods(chat.agents[2])).toContain('session/prompt'), WAIT)
       expect(methods(chat.agents[1])).toEqual(['initialize', 'session/resume'])
       expect(methods(chat.agents[2]).slice(0, 2)).toEqual(['initialize', 'session/new'])
@@ -68,6 +101,7 @@ describe(
         action: 'skip-reopen'
       })
       expect(chat.failures.filter(({ kind }) => kind === 'refused-send')).toEqual([])
+      expect(startedFor).toEqual([clientMessageId])
     })
 
     it('rejects the send once, with commit provenance, when the replacement fails too', async () => {
@@ -101,6 +135,17 @@ describe(
     it("keeps each source's secret out of the breaker's log and redacted in Details and spans (T4(e), G8)", async () => {
       // `ghp_` and 36 alphanumerics, which the redactor names a GitHub token; one per source.
       const token = (source: string) => `ghp_${source}${'7f3a'.repeat(9)}`.slice(0, 40)
+      // Each source's nonsecret words, beside its token, show which source a text kept.
+      const expectSourcesRedacted = (text: string) => {
+        // stderr: its words stay, its token redacted in place.
+        expect(text).toContain('stderr-context-charlie token [redacted:github-token] refused')
+        // The error's data: its words stay; its token field is left out whole.
+        expect(text).toContain('"context":"data-context-bravo"')
+        expect(text).not.toContain('"token"')
+        // The error's message is not part of the detail at all.
+        expect(text).not.toContain('msg-context-alpha')
+        expect(text).not.toContain('ghp_')
+      }
       const spans: unknown[] = []
       setActiveSink({
         push: (record) => spans.push(record),
@@ -109,9 +154,10 @@ describe(
       })
       const failNew: Script = (agent, child) =>
         agent.on('session/new', (frame) => {
-          child.stderr = `agy: token ${token('STDERR')} refused`
-          agent.fail(frame, -32603, `Internal error ${token('MSG')}`, {
+          child.stderr = `agy: stderr-context-charlie token ${token('STDERR')} refused`
+          agent.fail(frame, -32603, `Internal error msg-context-alpha ${token('MSG')}`, {
             errorName: 'ServerUnavailable',
+            context: 'data-context-bravo',
             token: token('DATA')
           })
         })
@@ -142,20 +188,34 @@ describe(
         expect(JSON.stringify(fields)).not.toContain('ghp_')
         expect(JSON.stringify(fields)).not.toContain('[redacted')
       }
-      const detail = JSON.stringify((await chat.rig.submission(sent.id))?.rejection)
-      expect(detail).toContain('[redacted:github-token]')
-      expect(detail).not.toContain('ghp_')
+      const rejection = (await chat.rig.submission(sent.id))?.rejection
+      expect(JSON.stringify(rejection)).not.toContain('ghp_')
+      const detail =
+        rejection &&
+        'detail' in rejection &&
+        typeof rejection.detail === 'object' &&
+        rejection.detail !== null &&
+        'text' in rejection.detail
+          ? rejection.detail.text
+          : undefined
+      expect(typeof detail).toBe('string')
+      expectSourcesRedacted(String(detail))
       const opened = spanAttributes(spans, 'agentSession.provider-open-failed')
       expect(opened.map((attributes) => attributes.retry)).toEqual(['safe', 'never'])
       const { retry, openMs, ...projection } = opened[1]!
       expect(retry).toBe('never')
       expect(typeof openMs).toBe('number')
+      expect(openMs).toBeGreaterThanOrEqual(0)
+      expect(typeof projection.providerDetail).toBe('string')
+      expectSourcesRedacted(String(projection.providerDetail))
+      // The span's failure names the fact alone, never a source's words.
+      expect(projection.failure).toBe('startFailed')
       expect(projection).toEqual({
         level: 'warn',
         message: 'a provider could not finish starting',
         sessionId: SESSION,
         failure: 'startFailed',
-        providerDetail: expect.stringContaining('[redacted:github-token]'),
+        providerDetail: projection.providerDetail,
         errorCode: -32603
       })
       expect(JSON.stringify(spans)).not.toContain('ghp_')
@@ -165,7 +225,7 @@ describe(
 
 describe(
   'an agent that ends while its start settles unheld turns (T5(j), G1, H2, H5)',
-  // The held-write case outlasts the real 5 s exit grace before its own WAIT-bounded waits.
+  // Each case drives a real host through a restart and a held start; waits share WAIT's bound.
   { timeout: 30_000 },
   () => {
     /** Holds the real unheld-turn write of the first start, and reports when it was entered. */
@@ -183,6 +243,7 @@ describe(
         }
         return settle(input)
       }
+      releases.push(() => release.resolve())
       return { entered: entered.promise, release: () => release.resolve() }
     }
 
@@ -190,6 +251,7 @@ describe(
       const exitOnInitialize: Script = (agent, child) =>
         agent.on('initialize', () => child.exit({ code: 1, signal: null, processless: false }))
       const chat = await antigravityChat({ scripts: [() => {}, exitOnInitialize] })
+      const clock = controlStartupClock(chat)
       const held = await heldWrite(chat)
       const sent = chat.rig.send('Continue')
       expect(await sent.result).toMatchObject({ ok: true })
@@ -206,9 +268,10 @@ describe(
         WAIT
       )
       const recorded = chat.router.startupEnding(SESSION, generation!)
-      const graceSpent = STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS + 200
-      // ast-grep-ignore: test-no-real-time-wait -- the host's real startup tracker must outlast its exit grace while the write holds; no event marks the answered grace.
-      await new Promise((resolve) => setTimeout(resolve, graceSpent))
+      // The tracker's own check, past the exit grace, finds the recorded ending: no breach.
+      clock.advance(STRUCTURED_AGENT_SESSION_STARTUP_EXIT_GRACE_MS + 1)
+      const { startupAttempts } = chat.rig.host.collaboratorsForTests().runtimeState
+      expect(startupAttempts['open'].get(SESSION)?.exitAnswered).toBe(true)
       expect(chat.logs.filter(({ fields }) => fields.scope === 'startup-contract')).toEqual([])
       expect(chat.rig.host.collaboratorsForTests().sessions.get(SESSION)?.child?.phase).toBe(
         'starting'
@@ -229,10 +292,8 @@ describe(
     // proves anything about the saved session, and the child never counts as having come up.
     for (const ending of ['Stop', 'close', 'expiry'] as const) {
       it(`ends the start without evidence or came-up on ${ending} during the held write`, async () => {
-        const chat = await antigravityChat({
-          scripts: [() => {}],
-          ...(ending === 'expiry' ? { startupLimits: { ceilingMs: 2_000 } } : {})
-        })
+        const chat = await antigravityChat({ scripts: [() => {}] })
+        const clock = controlStartupClock(chat)
         const held = await heldWrite(chat)
         const sent = chat.rig.send('Continue')
         expect(await sent.result).toMatchObject({ ok: true })
@@ -247,6 +308,8 @@ describe(
               ? chat.rig.host.close(SESSION, 'evict')
               : Promise.resolve()
         if (ending === 'expiry') {
+          // Only this start's own ceiling passes; the tracker's check expires it.
+          clock.advance(STRUCTURED_AGENT_SESSION_STARTUP_CEILING_MS)
           await vi.waitFor(
             () =>
               expect(

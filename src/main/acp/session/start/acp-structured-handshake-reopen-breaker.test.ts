@@ -198,6 +198,22 @@ const inOtherFolderSpec: AcpLaunchSpec = {
 const cwdOf = (params: unknown): unknown =>
   typeof params === 'object' && params !== null && 'cwd' in params ? params.cwd : undefined
 
+/** The `diagnostic` each agent error in `error`'s cause chain answered with, outermost first. */
+function diagnosticsOf(error: unknown): unknown[] {
+  const found: unknown[] = []
+  for (let at = error; at instanceof Error; at = at.cause) {
+    if (
+      'data' in at &&
+      typeof at.data === 'object' &&
+      at.data !== null &&
+      'diagnostic' in at.data
+    ) {
+      found.push(at.data.diagnostic)
+    }
+  }
+  return found
+}
+
 const outageAnswer = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
   agent.fail(frame, -32603, 'Internal error', { errorName: 'ServerUnavailable' })
 
@@ -424,21 +440,44 @@ describe('the Antigravity reopen breaker (T1)', () => {
   })
 
   describe("the shared folder probe's own failures (C1-B, T1(k), H4)", () => {
-    for (const listing of ['outage', 'exit'] as const) {
-      it(`neither counts nor marks an ${listing} while listing sessions`, async () => {
-        const run = await openWithBreaker({
-          spec: inOtherFolderSpec,
-          resume: (frame, agent) => outageAnswer(agent, frame),
-          listSessions: (frame, agent, child) =>
-            listing === 'outage' ? outageAnswer(agent, frame) : child.connection.exit()
-        })
-        expect(run.methods).toContain('session/list')
-        expect(run.methods).not.toContain('session/new')
-        expect(run.error).toBeDefined()
-        expect(savedSessionReopenFailed(run.error)).toBe(false)
-        expect(run.entry).toBeUndefined()
-        expect(run.actions).toEqual([])
+    const reopenRefused = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
+      agent.fail(frame, -32603, 'reopen refused', {
+        errorName: 'ServerUnavailable',
+        diagnostic: 'reopen-side'
       })
+    const listingRefused = (agent: AcpScriptedAgent, frame: BreakerFrame) =>
+      agent.fail(frame, -32603, 'listing refused', {
+        errorName: 'ServerUnavailable',
+        diagnostic: 'probe-side'
+      })
+
+    for (const [route, spec] of [
+      ['breaker', inOtherFolderSpec],
+      ['shared path', { ...inOtherFolderSpec, reopenRecovery: undefined }]
+    ] as const) {
+      for (const listing of ['outage', 'exit'] as const) {
+        it(`neither counts nor marks an ${listing} while listing sessions, and forwards it (${route})`, async () => {
+          const run = await openWithBreaker({
+            spec,
+            resume: (frame, agent) => reopenRefused(agent, frame),
+            listSessions: (frame, agent, child) =>
+              listing === 'outage' ? listingRefused(agent, frame) : child.connection.exit()
+          })
+          expect(run.methods).toContain('session/list')
+          expect(run.methods).not.toContain('session/new')
+          // The probe's own failure is what the start throws, not the reopen's refusal before it.
+          if (listing === 'outage') {
+            expect(run.error).toMatchObject({ message: 'listing refused' })
+            expect(diagnosticsOf(run.error)).toEqual(['probe-side'])
+          } else {
+            expect(run.error).toBeInstanceOf(AcpAgentExitedError)
+            expect(diagnosticsOf(run.error)).toEqual([])
+          }
+          expect(savedSessionReopenFailed(run.error)).toBe(false)
+          expect(run.entry).toBeUndefined()
+          expect(run.actions).toEqual([])
+        })
+      }
     }
 
     it("counts and marks the follow-up reopen's own outage in the listed folder", async () => {
@@ -470,6 +509,10 @@ describe('the Antigravity reopen breaker (T1)', () => {
         listSessions: (frame, agent) =>
           agent.reply(frame, { sessions: [{ sessionId: 'earlier-session', cwd: '/moved' }] })
       })
+      const reopenedIn = run.frames
+        .filter(({ method }) => method === 'session/resume')
+        .map(({ params }) => cwdOf(params))
+      expect(reopenedIn).toContain('/moved')
       expect(run.error).toBeDefined()
       expect(savedSessionReopenFailed(run.error)).toBe(false)
       expect(run.entry).toBeUndefined()
