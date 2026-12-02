@@ -91,14 +91,23 @@ function currentOrcadPreflightRuntimeIdentity(): OrcadPreflightRuntimeIdentity {
 
 async function runStartupPreflightChild(directory: string, identity: string): Promise<void> {
   const nonce = randomUUID()
+  const compiled = isBunCompiledExecutable()
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    ORCA_BACKGROUND_LAUNCH: '1',
+    ...orcadCompileCacheEnv(directory)
+  }
+  if (compiled) {
+    delete env.BUN_BE_BUN
+  }
   // Keep disposable SQLite ownership and native state out of the serving process.
   const result = await runProcess({
     program: process.execPath,
-    args: isBunCompiledExecutable()
+    args: compiled
       ? [ORCAD_STARTUP_PREFLIGHT_FLAG, nonce]
       : [join(directory, ORCAD_SERVER_ENTRY_FILENAME), ORCAD_STARTUP_PREFLIGHT_FLAG, nonce],
     // Reuse the serving runtime code cache for this identical bundle.
-    env: { ...process.env, ORCA_BACKGROUND_LAUNCH: '1', ...orcadCompileCacheEnv(directory) },
+    env,
     timeoutMs: ORCAD_PROFILE_PREFLIGHT_TIMEOUT_MS,
     maxOutputBytes: 64 * 1024,
     terminationBarrier: true

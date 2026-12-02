@@ -175,6 +175,11 @@ function verifyPackagedOrcadTemplate(resourcesDir, targets = ORCAD_TEMPLATE_TARG
     )
   }
   const standalone = manifest.schemaVersion === 6 && manifest.runtime === 'standalone-bun'
+  if ((manifest.schemaVersion === 6) !== (manifest.runtime === 'standalone-bun')) {
+    throw new Error(
+      '[verify-packaged-orcad-template] schemaVersion 6 requires runtime "standalone-bun" and vice versa'
+    )
+  }
   const hasPackagedCommon = Object.hasOwn(manifest, 'packagedCommonPaths')
   if (hasPackagedCommon && manifest.schemaVersion !== 5 && manifest.schemaVersion !== 6) {
     throw new Error(

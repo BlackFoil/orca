@@ -51,6 +51,10 @@ export class DaemonRequestRouter {
     this.processInspections = new DaemonProcessInspections(options.host)
   }
 
+  isHandoverExporting(): boolean {
+    return this.handoverExporting
+  }
+
   async route(clientId: string, request: DaemonRequest): Promise<unknown> {
     const client = this.options.connections.get(clientId)
     switch (request.type) {
@@ -70,14 +74,11 @@ export class DaemonRequestRouter {
       case 'toolRelayFrontServe':
       case 'toolRelayFrontRevoke':
         throw new Error('Tool relay front requests are answered before routing')
-      case 'startHistorySeedTransfer': {
+      case 'startHistorySeedTransfer':
         if (!client?.authenticatedPairEstablished || client.streamSocket === null) {
           throw new Error('Daemon client connection is incomplete; reconnect')
         }
-        return {
-          transferId: this.options.historySeedTransfers.start(clientId, request.payload)
-        }
-      }
+        return { transferId: this.options.historySeedTransfers.start(clientId, request.payload) }
       case 'appendHistorySeedTransfer':
         this.options.historySeedTransfers.append(
           clientId,

@@ -26,6 +26,7 @@ export type MacRustDaemonLaunchdParams = {
   tokenPath: string
   launchNonce: string
   expectedLaunchNonce: string | null
+  startupTimeoutMs?: number
 }
 
 export type MacRustDaemonLaunchdResult = {
@@ -39,6 +40,7 @@ function buildMacRustDaemonLaunchJob(
 ): Record<string, unknown> {
   const env: NodeJS.ProcessEnv = { ...params.env }
   delete env.ELECTRON_RUN_AS_NODE
+  delete env.BUN_BE_BUN
   delete env.NODE_CHANNEL_FD
   delete env.NODE_CHANNEL_SERIALIZATION_MODE
   delete env.NODE_UNIQUE_ID
@@ -69,8 +71,9 @@ export async function launchMacRustDaemonViaLaunchd(
   if (process.platform !== 'darwin' || uid === undefined) {
     return null
   }
-  // Suffix `.rust` so this job never collides with the Node daemon or lazy Node relay daemon.
-  const label = `${macDaemonJobLabel(params.userDataPath)}.rust`
+  // Unique per-launch suffix so staged Rust->Rust live handovers never collide with the incumbent job.
+  const shortNonce = params.launchNonce.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8) || '0'
+  const label = `${macDaemonJobLabel(params.userDataPath)}.rust.${shortNonce}`
   const domain = `gui/${uid}`
   const service = `${domain}/${label}`
 
@@ -114,13 +117,13 @@ export async function launchMacRustDaemonViaLaunchd(
     maxOutputBytes: 8192
   }).finally(removeJobFile)
   if (bootstrap.timedOut || bootstrap.code !== 0) {
-    await releaseMacDaemonJob(service)
+    await stopMacDaemonJob(service)
     console.warn('[daemon] launchd refused macOS Rust daemon; falling back to spawn')
     return null
   }
 
   const client = new DaemonClient({ socketPath: params.socketPath, tokenPath: params.tokenPath })
-  const readyByMs = Date.now() + STARTUP_TIMEOUT_MS
+  const readyByMs = Date.now() + (params.startupTimeoutMs ?? STARTUP_TIMEOUT_MS)
   for (;;) {
     const remaining = Math.max(1, readyByMs - Date.now())
     try {
@@ -130,7 +133,9 @@ export async function launchMacRustDaemonViaLaunchd(
       client.disconnect()
       const state = await readMacDaemonJobState(service)
       if (state === 'stopped' || state === 'missing' || Date.now() >= readyByMs) {
-        await releaseMacDaemonJob(service)
+        await (state === 'stopped' || state === 'missing'
+          ? releaseMacDaemonJob(service)
+          : stopMacDaemonJob(service))
         return null
       }
       await delay(JOB_CHECK_INTERVAL_MS)

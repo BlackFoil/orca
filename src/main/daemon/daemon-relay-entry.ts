@@ -26,7 +26,7 @@ function canHostProviderSpawn(): boolean {
   ) {
     return false
   }
-  return /\/(?:Orca Agents|Orca Terminal Host)\.app\/Contents\/MacOS\/(?:Orca Agents|orca-terminal-host)$/.test(
+  return /\/(?:Orca Agents|Orca Terminal Host)\.app\/Contents\/MacOS\/(?:Orca Agents|Orca Terminal Host|orca-terminal-host)$/.test(
     process.execPath
   )
 }

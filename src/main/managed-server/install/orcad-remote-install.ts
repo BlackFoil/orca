@@ -5,6 +5,7 @@ import {
   isOrcadExecutableArtifact,
   orcadArtifactFilenames
 } from '../../../shared/remote-runtime/orcad-distribution/orcad-artifacts'
+import { orcadStandaloneArtifactFilenames } from '../../../shared/remote-runtime/orcad-distribution/orcad-standalone-artifacts'
 import { orcadStandaloneExecutable } from '../../../shared/remote-runtime/orcad-distribution/orcad-standalone-executable'
 import { orcadAgentBrowserNativeName } from '../../../shared/remote-runtime/orcad-distribution/orcad-agent-browser-name'
 import type { NodeRuntimeTarget } from '../../../shared/node-runtime/node-runtime-pin'
@@ -62,15 +63,19 @@ export async function installOrcadBundle(
   fullVersion: string,
   remoteDir: string
 ): Promise<'uploaded' | 'reused'> {
-  if (options.recordedNodeRuntimeProbe && (await cachedOrcadSlotInstalled(options, remoteDir))) {
-    return 'reused'
-  }
   const isStandaloneSlot = await access(
     join(options.localOrcadDir, orcadStandaloneExecutable(options.target))
   ).then(
     () => true,
     () => false
   )
+  if (
+    !isStandaloneSlot &&
+    options.recordedNodeRuntimeProbe &&
+    (await cachedOrcadSlotInstalled(options, remoteDir))
+  ) {
+    return 'reused'
+  }
   if (!isStandaloneSlot) {
     // Existing Node slot bytes are unusable without their referenced runtime.
     await ensureRemoteOrcadNodeRuntime({
@@ -290,17 +295,13 @@ export function executablePermissionsCommand(
   )
   if (standalone) {
     const standaloneBin = joinRemotePath(host, directory, orcadStandaloneExecutable(target))
-    const optionalExecutables = [
-      ...orcadArtifactFilenames(target, [])
-        .filter((artifact) => isOrcadExecutableArtifact(artifact) && !artifact.includes('node-pty'))
-        .map((artifact) =>
-          quotePosixShell(joinRemotePath(host, directory, ...artifact.split('/')))
-        ),
-      ...browsers
-    ]
+    const requiredStandalone = orcadStandaloneArtifactFilenames(target, [])
+      .filter(isOrcadExecutableArtifact)
+      .map((artifact) => quotePosixShell(joinRemotePath(host, directory, ...artifact.split('/'))))
+    const allRequired = [...new Set([quotePosixShell(standaloneBin), ...requiredStandalone])]
     return (
-      `chmod 755 ${quotePosixShell(standaloneBin)} && ` +
-      `for executable in ${optionalExecutables.join(' ')}; do ` +
+      `chmod 755 ${allRequired.join(' ')} && ` +
+      `for executable in ${[...browsers].join(' ')}; do ` +
       'if [ -f "$executable" ]; then chmod 755 "$executable" || exit $?; fi; done'
     )
   }

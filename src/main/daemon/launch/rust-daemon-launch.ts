@@ -16,12 +16,14 @@ import {
 import { resolveLinuxRustDaemonScopeCommand } from '../executable-host/linux/linux-rust-daemon-scope'
 import {
   getMacDaemonBundleRoot,
+  MAC_RUST_DAEMON_COPY_PREFIX,
   materializeMacRustDaemonBundle,
   requiresMacSignedTerminalHostBundle
 } from '../executable-host/macos/macos-daemon-bundle'
 import { retireOtherMacDaemonCopies } from '../executable-host/macos/macos-daemon-bundle-retirement'
 import { launchMacRustDaemonViaLaunchd } from '../executable-host/macos/macos-rust-daemon-launchd'
 import { DaemonClient } from '../transport/client/daemon-client'
+import { FD_CLOSING_EXEC_ARGS, resolveDaemonFdClosingExec } from './daemon-fd-closing-exec'
 import { terminateLaunchedDaemonChild } from './daemon-launched-child'
 import { buildDaemonScriptArgs } from './daemon-launched-child-spawn'
 import {
@@ -31,6 +33,20 @@ import {
 
 const RUST_DAEMON_STARTUP_TIMEOUT_MS = 5_000
 const RUST_DAEMON_POLL_INTERVAL_MS = 40
+
+function trackTerminalHostLaunch(
+  outcome: 'launched' | 'fallback_node',
+  reason:
+    | 'ok'
+    | 'disabled_env'
+    | 'binary_missing'
+    | 'relocation_failed'
+    | 'windows_relocation_failed'
+    | 'spawn_error'
+    | 'startup_timeout'
+): void {
+  trackRustNativeDaemonLaunch({ daemon: 'terminal_host', outcome, reason })
+}
 
 export function rustDaemonCandidates(
   layout: WorkerEntryLayout = currentWorkerEntryLayout(__dirname)
@@ -57,25 +73,26 @@ export function rustDaemonCandidates(
   ]
 }
 
-export async function resolveRustDaemonBinary(): Promise<string | null> {
-  // Default ON on macOS, Linux, and Windows (`ORCA_USE_RUST_DAEMON=0` kill switch).
-  const enabled = process.env.ORCA_USE_RUST_DAEMON !== '0'
-  if (!enabled) {
-    trackRustNativeDaemonLaunch({
-      daemon: 'terminal_host',
-      outcome: 'fallback_node',
-      reason: 'disabled_env'
-    })
-    return null
-  }
-  if (
+function isPackagedMacElectronApp(): boolean {
+  return (
+    typeof process.versions.electron === 'string' &&
+    typeof process.resourcesPath === 'string' &&
     requiresMacSignedTerminalHostBundle({
       platform: process.platform,
       terminalHostBinOverride: process.env.ORCA_TERMINAL_HOST_BIN,
       bunCompiledExecutable: isBunCompiledExecutable(),
       packaged: hasAppEnvironment() && getAppEnvironment().isPackaged()
     })
-  ) {
+  )
+}
+
+export async function resolveRustDaemonBinary(): Promise<string | null> {
+  // Default ON on macOS, Linux, and Windows (`ORCA_USE_RUST_DAEMON=0` kill switch).
+  if (process.env.ORCA_USE_RUST_DAEMON === '0') {
+    trackTerminalHostLaunch('fallback_node', 'disabled_env')
+    return null
+  }
+  if (isPackagedMacElectronApp()) {
     // Packaged macOS must run the signed `Orca Terminal Host.app` bundle (matching Orca.app's
     // CFBundleIdentifier and designated requirement) so launchd preserves TCC grants without re-prompting.
     const controller = new AbortController()
@@ -83,18 +100,14 @@ export async function resolveRustDaemonBinary(): Promise<string | null> {
     try {
       const root = getMacDaemonBundleRoot(getAppEnvironment().getPath('userData'))
       const bundle = await materializeMacRustDaemonBundle(root, controller.signal)
-      void retireOtherMacDaemonCopies(root, bundle.directory)
+      void retireOtherMacDaemonCopies(root, bundle.directory, MAC_RUST_DAEMON_COPY_PREFIX)
       return bundle.execPath
     } catch (error) {
       console.warn(
         '[daemon] failed to materialize signed macOS Rust terminal host bundle; falling back to Node:',
         error
       )
-      trackRustNativeDaemonLaunch({
-        daemon: 'terminal_host',
-        outcome: 'fallback_node',
-        reason: 'relocation_failed'
-      })
+      trackTerminalHostLaunch('fallback_node', 'relocation_failed')
       return null
     } finally {
       clearTimeout(timer)
@@ -108,11 +121,10 @@ export async function resolveRustDaemonBinary(): Promise<string | null> {
       if (shouldRelocateRustDaemonBinary(candidate)) {
         const relocated = await relocateRustDaemonBinary(candidate, binName)
         if (!relocated) {
-          trackRustNativeDaemonLaunch({
-            daemon: 'terminal_host',
-            outcome: 'fallback_node',
-            reason: process.platform === 'win32' ? 'windows_relocation_failed' : 'relocation_failed'
-          })
+          trackTerminalHostLaunch(
+            'fallback_node',
+            process.platform === 'win32' ? 'windows_relocation_failed' : 'relocation_failed'
+          )
         }
         return relocated
       }
@@ -121,11 +133,7 @@ export async function resolveRustDaemonBinary(): Promise<string | null> {
       // Try next candidate path.
     }
   }
-  trackRustNativeDaemonLaunch({
-    daemon: 'terminal_host',
-    outcome: 'fallback_node',
-    reason: 'binary_missing'
-  })
+  trackTerminalHostLaunch('fallback_node', 'binary_missing')
   return null
 }
 
@@ -163,6 +171,7 @@ export type RustDaemonLaunchParams = {
   pidPath: string
   launchNonce: string
   macosLoginSessionWatch: boolean
+  startupTimeoutMs?: number
   spawnAdmission?: 'observe' | 'enforce'
 }
 
@@ -192,11 +201,7 @@ async function spawnAndWaitForRustDaemon(
   } catch (error) {
     if (!isScopedAttempt) {
       console.warn('[daemon] failed to spawn orca-terminal-host, falling back to Node:', error)
-      trackRustNativeDaemonLaunch({
-        daemon: 'terminal_host',
-        outcome: 'fallback_node',
-        reason: 'spawn_error'
-      })
+      trackTerminalHostLaunch('fallback_node', 'spawn_error')
     }
     return null
   }
@@ -212,7 +217,7 @@ async function spawnAndWaitForRustDaemon(
     params.socketPath,
     params.tokenPath,
     params.pidPath ? params.launchNonce : null,
-    Date.now() + RUST_DAEMON_STARTUP_TIMEOUT_MS,
+    Date.now() + (params.startupTimeoutMs ?? RUST_DAEMON_STARTUP_TIMEOUT_MS),
     () => exited
   )
   if (!client) {
@@ -222,7 +227,7 @@ async function spawnAndWaitForRustDaemon(
   return { child, client, shutdown: () => terminateLaunchedDaemonChild(child) }
 }
 
-/** Launcher for `native/orca-terminal-host` (default ON on macOS/Linux; opt-in on Windows). */
+/** Launcher for `native/orca-terminal-host` (default ON on macOS/Linux/Windows). */
 export async function tryLaunchRustDaemon(
   params: RustDaemonLaunchParams,
   resolvedBinPath?: string | null
@@ -246,14 +251,14 @@ export async function tryLaunchRustDaemon(
     ...process.env,
     ORCA_USER_DATA_PATH: params.userDataPath
   }
+  delete daemonEnv.ELECTRON_RUN_AS_NODE
+  delete daemonEnv.BUN_BE_BUN
+  delete daemonEnv.NODE_CHANNEL_FD
+  delete daemonEnv.NODE_CHANNEL_SERIALIZATION_MODE
+  delete daemonEnv.NODE_UNIQUE_ID
   removeChromiumDisabledSessionBus(daemonEnv)
 
-  if (
-    process.platform === 'darwin' &&
-    params.macosLoginSessionWatch &&
-    hasAppEnvironment() &&
-    getAppEnvironment().isPackaged()
-  ) {
+  if (params.macosLoginSessionWatch && isPackagedMacElectronApp()) {
     const launchdResult = await launchMacRustDaemonViaLaunchd({
       binPath,
       args: finalArgs,
@@ -262,11 +267,12 @@ export async function tryLaunchRustDaemon(
       socketPath: params.socketPath,
       tokenPath: params.tokenPath,
       launchNonce: params.launchNonce,
-      expectedLaunchNonce: params.pidPath ? params.launchNonce : null
+      expectedLaunchNonce: params.pidPath ? params.launchNonce : null,
+      startupTimeoutMs: params.startupTimeoutMs
     })
     if (launchdResult) {
       if (params.pidPath) {
-        trackRustNativeDaemonLaunch({ daemon: 'terminal_host', outcome: 'launched', reason: 'ok' })
+        trackTerminalHostLaunch('launched', 'ok')
       }
       return { child: null, client: launchdResult.client, shutdown: launchdResult.shutdown }
     }
@@ -285,11 +291,7 @@ export async function tryLaunchRustDaemon(
       const scopedResult = await spawnAndWaitForRustDaemon(scopedSpec, params, true)
       if (scopedResult) {
         if (params.pidPath) {
-          trackRustNativeDaemonLaunch({
-            daemon: 'terminal_host',
-            outcome: 'launched',
-            reason: 'ok'
-          })
+          trackTerminalHostLaunch('launched', 'ok')
         }
         return scopedResult
       }
@@ -299,22 +301,22 @@ export async function tryLaunchRustDaemon(
     }
   }
 
-  const directResult = await spawnAndWaitForRustDaemon(
-    { command: binPath, args: finalArgs, env: daemonEnv },
-    params,
-    false
-  )
+  const fdClosingExec = await resolveDaemonFdClosingExec()
+  const directSpec = fdClosingExec
+    ? {
+        command: fdClosingExec,
+        args: [...FD_CLOSING_EXEC_ARGS, binPath, ...finalArgs],
+        env: daemonEnv
+      }
+    : { command: binPath, args: finalArgs, env: daemonEnv }
+  const directResult = await spawnAndWaitForRustDaemon(directSpec, params, false)
   if (!directResult) {
     console.warn('[daemon] orca-terminal-host did not become ready in time; falling back to Node')
-    trackRustNativeDaemonLaunch({
-      daemon: 'terminal_host',
-      outcome: 'fallback_node',
-      reason: 'startup_timeout'
-    })
+    trackTerminalHostLaunch('fallback_node', 'startup_timeout')
     return null
   }
   if (params.pidPath) {
-    trackRustNativeDaemonLaunch({ daemon: 'terminal_host', outcome: 'launched', reason: 'ok' })
+    trackTerminalHostLaunch('launched', 'ok')
   }
   return directResult
 }

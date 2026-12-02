@@ -64,7 +64,9 @@ function sha256(path) {
 }
 
 const isStandaloneBunMode =
-  process.argv.includes('--standalone-bun') || process.env.ORCA_ORCAD_STANDALONE_BUN === '1'
+  process.argv.includes('--standalone-bun') ||
+  process.env.ORCA_ORCAD_STANDALONE_BUN === '1' ||
+  process.env.ORCA_ORCAD_STANDALONE_BUN === 'true'
 
 function prebuiltSlotsDir() {
   const index = process.argv.indexOf('--prebuilt-slots-dir')

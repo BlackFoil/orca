@@ -6,7 +6,7 @@ import { MAC_TERMINAL_HOST_BUNDLE } from './macos-daemon-bundle'
 
 const LSREGISTER =
   '/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
-let collectionInFlight: Promise<void> | null = null
+const collectionInFlight = new Map<string, Promise<void>>()
 
 /** Delete only after a complete lsof scan reports no users. */
 export async function retireUnusedMacDaemonCopy(directory: string): Promise<void> {
@@ -47,9 +47,12 @@ export async function retireUnusedMacDaemonCopy(directory: string): Promise<void
   }
 }
 
-async function collect(root: string, current: string): Promise<void> {
+async function collect(root: string, current: string, prefix?: string): Promise<void> {
   const names = await readdir(root).catch(() => [])
   for (const name of names) {
+    if (prefix && !name.startsWith(prefix)) {
+      continue
+    }
     const directory = join(root, name)
     // This process may still be copying its own staging directories.
     if (directory !== current && !name.includes(`.staging-${process.pid}-`)) {
@@ -58,10 +61,19 @@ async function collect(root: string, current: string): Promise<void> {
   }
 }
 
-/** Coalesce background collection across simultaneous terminal launches. */
-export function retireOtherMacDaemonCopies(root: string, current: string): Promise<void> {
-  collectionInFlight ??= collect(root, current).finally(() => {
-    collectionInFlight = null
-  })
-  return collectionInFlight
+/** Coalesce background collection across simultaneous terminal launches, scoped by copy prefix. */
+export function retireOtherMacDaemonCopies(
+  root: string,
+  current: string,
+  prefix?: string
+): Promise<void> {
+  const key = `${root}\0${prefix ?? ''}`
+  let pending = collectionInFlight.get(key)
+  if (!pending) {
+    pending = collect(root, current, prefix).finally(() => {
+      collectionInFlight.delete(key)
+    })
+    collectionInFlight.set(key, pending)
+  }
+  return pending
 }

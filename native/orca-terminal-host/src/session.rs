@@ -158,6 +158,8 @@ impl PtyMasterHandle {
 
 struct PauseState {
     paused: bool,
+    /// Separate from client `paused` so handover never auto-unpauses after `PAUSE_FAILSAFE`.
+    handover_paused: bool,
     parked: bool,
 }
 
@@ -436,6 +438,7 @@ impl PtySession {
             pause_gate: (
                 Mutex::new(PauseState {
                     paused: false,
+                    handover_paused: false,
                     parked: false,
                 }),
                 Condvar::new(),
@@ -500,15 +503,25 @@ impl PtySession {
                     {
                         let (lock, cv) = &session_ref.pause_gate;
                         if let Ok(mut state) = lock.lock() {
-                            if state.paused && session_ref.is_alive.load(Ordering::Acquire) {
+                            if (state.paused || state.handover_paused)
+                                && session_ref.is_alive.load(Ordering::Acquire)
+                            {
                                 state.parked = true;
                                 cv.notify_all();
                                 let deadline = Instant::now() + PAUSE_FAILSAFE;
-                                while state.paused
+                                while (state.paused || state.handover_paused)
                                     && session_ref.is_alive.load(Ordering::Acquire)
                                     && !session_ref.handed_over.load(Ordering::Acquire)
                                 {
-                                    let remaining = deadline.saturating_duration_since(Instant::now());
+                                    if state.handover_paused {
+                                        let (guard, _) = cv
+                                            .wait_timeout(state, Duration::from_millis(500))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        state = guard;
+                                        continue;
+                                    }
+                                    let remaining =
+                                        deadline.saturating_duration_since(Instant::now());
                                     if remaining.is_zero() {
                                         state.paused = false;
                                         break;
@@ -768,6 +781,8 @@ impl PtySession {
             pause_gate: (
                 Mutex::new(PauseState {
                     paused: false,
+                    // Start adopted handover sessions paused until the full batch commits.
+                    handover_paused: true,
                     parked: false,
                 }),
                 Condvar::new(),
@@ -801,14 +816,23 @@ impl PtySession {
                     {
                         let (lock, cv) = &session_ref.pause_gate;
                         if let Ok(mut state) = lock.lock() {
-                            if state.paused && session_ref.is_alive.load(Ordering::Acquire) {
+                            if (state.paused || state.handover_paused)
+                                && session_ref.is_alive.load(Ordering::Acquire)
+                            {
                                 state.parked = true;
                                 cv.notify_all();
                                 let deadline = Instant::now() + PAUSE_FAILSAFE;
-                                while state.paused
+                                while (state.paused || state.handover_paused)
                                     && session_ref.is_alive.load(Ordering::Acquire)
                                     && !session_ref.handed_over.load(Ordering::Acquire)
                                 {
+                                    if state.handover_paused {
+                                        let (guard, _) = cv
+                                            .wait_timeout(state, Duration::from_millis(500))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        state = guard;
+                                        continue;
+                                    }
                                     let remaining =
                                         deadline.saturating_duration_since(Instant::now());
                                     if remaining.is_zero() {
@@ -922,14 +946,15 @@ impl PtySession {
         if !self.is_alive() {
             return None;
         }
-        // Pause the reader thread and wake it out of poll(2) so zero bytes can be read after snapshot.
+        // Pause the reader thread with handover_paused (exempt from 5s PAUSE_FAILSAFE) and wake it
+        // out of poll(2) so zero bytes can be read after snapshot.
         let (lock, cv) = &self.pause_gate;
         if let Ok(mut state) = lock.lock() {
-            state.paused = true;
+            state.handover_paused = true;
             if let Some(ref wakeup) = self.wakeup {
                 wakeup.wake();
             }
-            let deadline = Instant::now() + Duration::from_millis(500);
+            let deadline = Instant::now() + Duration::from_millis(1000);
             while !state.parked && self.is_alive.load(Ordering::Acquire) {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -939,6 +964,11 @@ impl PtySession {
                     .wait_timeout(state, remaining)
                     .unwrap_or_else(|e| e.into_inner());
                 state = guard;
+            }
+            if !state.parked && self.is_alive.load(Ordering::Acquire) {
+                state.handover_paused = false;
+                cv.notify_all();
+                return None;
             }
         }
         let fd = self
@@ -977,6 +1007,7 @@ impl PtySession {
         if let Ok(mut master) = self.master.lock() {
             *master = None;
         }
+        self.set_handover_paused(false);
         self.set_paused(false);
         if let Some(ref wakeup) = self.wakeup {
             wakeup.wake();
@@ -985,7 +1016,17 @@ impl PtySession {
 
     #[cfg(unix)]
     pub fn abort_handover(&self) {
+        self.set_handover_paused(false);
         self.set_paused(false);
+    }
+
+    #[cfg(unix)]
+    pub fn set_handover_paused(&self, paused: bool) {
+        let (lock, cv) = &self.pause_gate;
+        if let Ok(mut state) = lock.lock() {
+            state.handover_paused = paused;
+            cv.notify_all();
+        }
     }
 
     pub fn is_alive(&self) -> bool {

@@ -23,7 +23,10 @@ export function commandLineMatchesDaemon(
   tokenPath: string
 ): boolean {
   return (
-    (commandLine.includes('daemon-entry') || commandLine.includes('orca-terminal-host')) &&
+    (commandLine.includes('daemon-entry') ||
+      commandLine.includes('daemon-relay-entry') ||
+      commandLine.includes('orca-terminal-host') ||
+      commandLine.includes('Orca Terminal Host')) &&
     commandLine.includes(socketPath) &&
     commandLine.includes(tokenPath)
   )

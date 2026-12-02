@@ -42,9 +42,11 @@ import {
   orcadRipgrepArtifact
 } from '../../../../src/shared/remote-runtime/orcad-distribution/orcad-artifacts.ts'
 import { computeOrcadFullVersion } from './orcad-artifact-version.mjs'
+import { stageOrcadLinearSdk } from './orcad-linear-sdk-package.mjs'
 import { stageOrcadMobileWebBundle } from './orcad-mobile-web-bundle.mjs'
 import { stageOrcadWindowsProcessTree } from './orcad-windows-process-tree.mjs'
 import { stageOrcadWindowsSecurity } from './orcad-windows-security.mjs'
+import { resolveBuildSourceCommit } from '../../build-identity/build-source-commit.mjs'
 
 const ROOT = join(import.meta.dirname, '../../..', '..')
 const argv = process.argv.slice(2)
@@ -88,19 +90,39 @@ const targetPlatform = bunTarget
   : process.platform
 const targetArch = bunTarget ? (bunTarget.includes('arm64') ? 'arm64' : 'x64') : process.arch
 const buildTargetKey = `${targetPlatform}-${targetArch}`
+const serverTarget =
+  targetPlatform === 'linux'
+    ? `${buildTargetKey}-${bunTarget?.includes('musl') ? 'musl' : 'glibc'}`
+    : buildTargetKey
+const isHostTarget =
+  targetPlatform === process.platform &&
+  targetArch === process.arch &&
+  (targetPlatform !== 'linux' || !bunTarget?.includes('musl'))
 const exeSuffix = isWindowsTarget ? '.exe' : ''
 const orcadBinPath = join(outDir, `orcad${exeSuffix}`)
 
 function resolveRustBinary(crateName, binName) {
   const filename = `${binName}${exeSuffix}`
   const explicitDir = process.env.ORCAD_RUST_BIN_DIR
-  const candidates = [
-    ...(explicitDir ? [join(explicitDir, filename)] : []),
-    join(ROOT, 'native', crateName, '.build', targetArch, filename),
-    join(ROOT, 'native', crateName, 'target', 'release', filename),
-    join(ROOT, 'native', crateName, 'target', 'debug', filename)
+  const targetQualified = [
+    ...(explicitDir
+      ? [join(explicitDir, serverTarget, filename), join(explicitDir, buildTargetKey, filename)]
+      : []),
+    join(ROOT, 'native', crateName, '.build', serverTarget, filename),
+    join(ROOT, 'native', crateName, '.build', buildTargetKey, filename),
+    ...(crateName === 'provider-exec'
+      ? [join(ROOT, 'out', 'orcad-prebuilds', serverTarget, 'provider-exec', filename)]
+      : [])
   ]
-  return candidates.find((candidate) => existsSync(candidate)) ?? null
+  const hostFallbacks = isHostTarget
+    ? [
+        ...(explicitDir ? [join(explicitDir, filename)] : []),
+        join(ROOT, 'native', crateName, '.build', targetArch, filename),
+        join(ROOT, 'native', crateName, 'target', 'release', filename),
+        join(ROOT, 'native', crateName, 'target', 'debug', filename)
+      ]
+    : []
+  return [...targetQualified, ...hostFallbacks].find((candidate) => existsSync(candidate)) ?? null
 }
 
 rmSync(outDir, { recursive: true, force: true })
@@ -135,7 +157,7 @@ for (const [crateName, binName, required] of [
   ['orca-terminal-host', 'orca-terminal-host', true],
   ['orca-sidecar', 'orca-sidecar', true],
   ['journal-file-lock', 'journal-file-lock', false],
-  ['provider-exec', 'orca-provider-exec', false]
+  ['provider-exec', 'orca-provider-exec', !isWindowsTarget]
 ]) {
   const source = resolveRustBinary(crateName, binName)
   if (!source) {
@@ -175,19 +197,16 @@ await Promise.all([
       logLevel: 'error'
     })
   ),
-  buildOrcadCli(join(outDir, ORCAD_CLI_ENTRY_FILENAME))
+  buildOrcadCli(join(outDir, ORCAD_CLI_ENTRY_FILENAME)),
+  stageOrcadLinearSdk(ROOT, outDir)
 ])
 const { version: cliVersion } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
 const cliPackagePath = join(outDir, ORCAD_CLI_PACKAGE_FILENAME)
 mkdirSync(dirname(cliPackagePath), { recursive: true })
 writeFileSync(
   cliPackagePath,
-  `${JSON.stringify({ type: 'commonjs', private: true, version: cliVersion })}\n`
+  `${JSON.stringify({ type: 'commonjs', private: true, version: cliVersion, commit: resolveBuildSourceCommit() })}\n`
 )
-const serverTarget =
-  targetPlatform === 'linux'
-    ? `${buildTargetKey}-${bunTarget?.includes('musl') ? 'musl' : 'glibc'}`
-    : buildTargetKey
 writeFileSync(join(outDir, ORCAD_SERVER_TARGET_FILENAME), `${serverTarget}\n`)
 
 // 3b. On Windows targets, stage N-API addons (`windows-process-tree.node`, `windows-security.node`) and `bin/orca.exe`.

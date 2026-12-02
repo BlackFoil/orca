@@ -5,6 +5,7 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync
@@ -29,18 +30,27 @@ const LINUX_MUSL_TARGETS = {
   arm64: 'aarch64-unknown-linux-musl'
 }
 
-const FINGERPRINT_FILES = [
+const STATIC_FINGERPRINT_FILES = [
   'native/orca-sidecar/Cargo.toml',
   'native/orca-sidecar/Cargo.lock',
   'native/orca-sidecar/.cargo/config.toml',
-  'native/orca-sidecar/src/canary.rs',
-  'native/orca-sidecar/src/main.rs',
-  'native/orca-sidecar/src/protocol.rs',
-  'native/orca-sidecar/src/filter.rs',
-  'native/orca-sidecar/src/linux_inotify.rs',
-  'native/orca-sidecar/src/watcher.rs',
   'config/scripts/native-build/build-orca-sidecar.mjs'
 ]
+
+function collectRustSourceFiles(dir, prefix = '') {
+  const files = []
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0
+  )) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      files.push(...collectRustSourceFiles(join(dir, entry.name), rel))
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      files.push(rel)
+    }
+  }
+  return files
+}
 
 function resolveLinuxMuslTarget(arch) {
   const muslTarget = LINUX_MUSL_TARGETS[arch]
@@ -65,8 +75,15 @@ function resolveLinuxMuslTarget(arch) {
 
 export function orcaSidecarFingerprint(root, platform, arch) {
   const hash = createHash('sha256').update(`${platform}:${arch}`)
-  for (const file of FINGERPRINT_FILES) {
-    hash.update('\0').update(readFileSync(join(root, file)))
+  const rustSources = collectRustSourceFiles(join(root, 'native', 'orca-sidecar', 'src')).map(
+    (rel) => `native/orca-sidecar/src/${rel}`
+  )
+  for (const file of [...STATIC_FINGERPRINT_FILES, ...rustSources]) {
+    hash
+      .update('\0')
+      .update(file)
+      .update('\0')
+      .update(readFileSync(join(root, file)))
   }
   return hash.digest('hex')
 }

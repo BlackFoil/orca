@@ -649,10 +649,23 @@ mod unix_tests {
             &json!({ "id": "k", "type": "kill", "payload": { "sessionId": "race" } }),
         );
         assert_eq!(read_json_line(&mut r_ok)["ok"], true);
-        send_json(&mut c_ok, &json!({ "id": "sd", "type": "shutdownIfIdle" }));
-        assert_eq!(read_json_line(&mut r_ok)["payload"]["retiring"], true);
+        // Must refuse shutdownIfIdle while another control client (`c_bad`) is still connected.
+        send_json(&mut c_ok, &json!({ "id": "sd-busy", "type": "shutdownIfIdle" }));
+        assert_eq!(read_json_line(&mut r_ok)["payload"]["retiring"], false);
         drop(s_bad);
+        drop(r_bad);
         drop(c_bad);
+        let retire_deadline = Instant::now() + Duration::from_secs(3);
+        let mut retired = false;
+        while Instant::now() < retire_deadline {
+            send_json(&mut c_ok, &json!({ "id": "sd", "type": "shutdownIfIdle" }));
+            if read_json_line(&mut r_ok)["payload"]["retiring"] == true {
+                retired = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(retired, "expected shutdownIfIdle to retire once sole control client remains");
         drop(s_ok);
         drop(c_ok);
         assert!(daemon.0.wait().unwrap().success());
@@ -956,6 +969,168 @@ mod unix_tests {
         drop(r2);
         let mut d2 = d2;
         assert!(d2.0.wait().unwrap().success());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torture_cancel_and_disconnect_races_leave_zero_orphaned_ptys() {
+        let dir = unique_temp_dir("cancel-race");
+        let sock = dir.join("daemon.sock");
+        let tok_path = dir.join("daemon.token");
+        let mut daemon = GuardChild(
+            Command::new(env!("CARGO_BIN_EXE_orca-terminal-host"))
+                .args([
+                    "--socket",
+                    sock.to_str().unwrap(),
+                    "--token",
+                    tok_path.to_str().unwrap(),
+                    "--spawn-admission",
+                    "enforce",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn daemon"),
+        );
+        let token = wait_for_file(&tok_path, Duration::from_secs(5));
+        let connect_ctrl = |cid: &str| {
+            let mut s = UnixStream::connect(&sock).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            send_json(
+                &mut s,
+                &json!({ "type": "hello", "version": 67, "token": token, "clientId": cid, "role": "control" }),
+            );
+            assert_eq!(read_json_line(&mut r)["ok"], true);
+            (s, r)
+        };
+
+        // 1. 40 live createOrAttach vs cancelCreateOrAttach races: whenever cancel returns
+        //    `canceled: true`, the session MUST NOT exist in `listSessions`.
+        let (mut c_main, mut r_main) = connect_ctrl("main");
+        let (mut c_other, mut r_other) = connect_ctrl("other");
+        let mut saw_canceled = 0usize;
+        for i in 0..40 {
+            let sid = format!("race-cancel-{i}");
+            let req_id = format!("req-{i}");
+            send_json(
+                &mut c_main,
+                &json!({
+                    "id": req_id,
+                    "type": "createOrAttach",
+                    "payload": { "sessionId": sid, "cols": 80, "rows": 24, "shellOverride": "/bin/sh" }
+                }),
+            );
+            // Cross-client cancel must never succeed against another client's spawn.
+            send_json(
+                &mut c_other,
+                &json!({ "id": format!("xc-{i}"), "type": "cancelCreateOrAttach", "payload": { "sessionId": sid, "requestId": req_id } }),
+            );
+            assert_eq!(read_json_line(&mut r_other)["payload"]["canceled"], false);
+
+            // Same-client cancel races with the background spawn worker.
+            if i % 3 == 1 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            send_json(
+                &mut c_main,
+                &json!({ "id": format!("can-{i}"), "type": "cancelCreateOrAttach", "payload": { "sessionId": sid, "requestId": req_id } }),
+            );
+            let m1 = read_json_line(&mut r_main);
+            let m2 = read_json_line(&mut r_main);
+            let (create_resp, cancel_resp) = if m1["id"] == req_id { (m1, m2) } else { (m2, m1) };
+            let canceled = cancel_resp["payload"]["canceled"] == true;
+            if canceled {
+                saw_canceled += 1;
+                assert_eq!(
+                    create_resp["ok"], false,
+                    "canceled=true must never coexist with ok=true createOrAttach: {create_resp}"
+                );
+                send_json(&mut c_main, &json!({ "id": format!("ls-{i}"), "type": "listSessions" }));
+                let ls = read_json_line(&mut r_main);
+                let sessions = ls["payload"]["sessions"].as_array().unwrap();
+                assert!(
+                    !sessions.iter().any(|s| s["sessionId"] == sid),
+                    "canceled=true left orphaned PTY {sid} in listSessions: {sessions:?}"
+                );
+            } else if create_resp["ok"] == true {
+                send_json(
+                    &mut c_main,
+                    &json!({ "id": format!("k-{i}"), "type": "kill", "payload": { "sessionId": sid } }),
+                );
+                assert_eq!(read_json_line(&mut r_main)["ok"], true);
+            }
+        }
+        assert!(saw_canceled > 0, "expected at least one race iteration to cancel mid-spawn");
+
+        // 2. Client disconnect mid-spawn leaves zero orphaned PTYs.
+        for i in 0..10 {
+            let sid = format!("disc-race-{i}");
+            let (mut c_tmp, r_tmp) = connect_ctrl(&format!("disc-{i}"));
+            send_json(
+                &mut c_tmp,
+                &json!({
+                    "id": format!("dreq-{i}"),
+                    "type": "createOrAttach",
+                    "payload": { "sessionId": sid, "cols": 80, "rows": 24, "shellOverride": "/bin/sh" }
+                }),
+            );
+            drop(r_tmp);
+            drop(c_tmp);
+        }
+        // Wait for worker threads to finish any in-flight spawns and verify zero orphaned sessions.
+        let settle_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            send_json(&mut c_main, &json!({ "id": "ls-disc", "type": "listSessions" }));
+            let ls = read_json_line(&mut r_main);
+            if ls["payload"]["sessions"].as_array().unwrap().is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < settle_deadline,
+                "disconnect mid-spawn left orphaned PTYs: {ls}"
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // 3. Fast-exiting command leaves zero dead sessions in listSessions.
+        send_json(
+            &mut c_main,
+            &json!({
+                "id": "fast-exit",
+                "type": "createOrAttach",
+                "payload": { "sessionId": "fast-exit-sid", "cols": 80, "rows": 24, "shellOverride": "/usr/bin/true" }
+            }),
+        );
+        let _ = read_json_line(&mut r_main);
+        let fast_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            send_json(&mut c_main, &json!({ "id": "ls-fast", "type": "listSessions" }));
+            let ls = read_json_line(&mut r_main);
+            if ls["payload"]["sessions"].as_array().unwrap().is_empty() {
+                break;
+            }
+            assert!(Instant::now() < fast_deadline, "fast-exiting PTY leaked in listSessions: {ls}");
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        drop(r_other);
+        drop(c_other);
+        let sd_deadline = Instant::now() + Duration::from_secs(3);
+        let mut retired = false;
+        while Instant::now() < sd_deadline {
+            send_json(&mut c_main, &json!({ "id": "sd", "type": "shutdownIfIdle" }));
+            if read_json_line(&mut r_main)["payload"]["retiring"] == true {
+                retired = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(retired, "daemon should retire cleanly once all clients and PTYs are gone");
+        drop(r_main);
+        drop(c_main);
+        assert!(daemon.0.wait().unwrap().success());
         let _ = fs::remove_dir_all(&dir);
     }
 }

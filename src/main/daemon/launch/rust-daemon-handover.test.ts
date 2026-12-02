@@ -88,6 +88,9 @@ describe('live handover retirement protocol', () => {
       throw new Error(`unexpected staged request ${type}`)
     })
     const incumbent = new ScriptedDaemonClient((type) => {
+      if (type === 'listSessions') {
+        return { sessions: [], liveRelays: 0, runningRelays: 0 }
+      }
       if (type === 'exportSessions') {
         return { exported: 2, sessionIds: ['a', 'b'], retiring: true }
       }
@@ -103,11 +106,30 @@ describe('live handover retirement protocol', () => {
     expect(stagedClient.sentOfType('rebindEndpoint')).toHaveLength(1)
   })
 
+  it('refuses handover before staging when an older incumbent owns live chat relays', async () => {
+    const incumbent = new ScriptedDaemonClient((type) => {
+      if (type === 'listSessions') {
+        return { sessions: [], liveRelays: 1, runningRelays: 1 }
+      }
+      throw new Error(`unexpected incumbent request ${type}`)
+    })
+    constructedClients.push(incumbent)
+
+    const result = await tryLiveHandoverToRustDaemon(params, BIN_PATH)
+    expect(result).toBeNull()
+    expect(tryLaunchRustDaemon).not.toHaveBeenCalled()
+    expect(incumbent.sentOfType('exportSessions')).toHaveLength(0)
+    expect(incumbent.sentOfType('shutdown')).toHaveLength(0)
+  })
+
   it('a refusal drains newly admitted sessions by re-export instead of forcing shutdown', async () => {
     stageDaemon((type) => (type === 'rebindEndpoint' ? {} : {}))
     let exportCalls = 0
     let idleAsks = 0
     const incumbent = new ScriptedDaemonClient((type) => {
+      if (type === 'listSessions') {
+        return { sessions: [], liveRelays: 0, runningRelays: 0 }
+      }
       if (type === 'exportSessions') {
         exportCalls += 1
         return { exported: 1, sessionIds: [`s${exportCalls}`] }
@@ -141,6 +163,9 @@ describe('live handover retirement protocol', () => {
       throw new Error(`unexpected staged request ${type}`)
     })
     const incumbent = new ScriptedDaemonClient((type) => {
+      if (type === 'listSessions') {
+        return { sessions: [], liveRelays: 0, runningRelays: 0 }
+      }
       if (type === 'exportSessions') {
         throw new Error('request timed out')
       }
@@ -161,7 +186,10 @@ describe('live handover retirement protocol', () => {
       }
       throw new Error(`unexpected staged request ${type}`)
     })
-    const incumbent = new ScriptedDaemonClient(() => {
+    const incumbent = new ScriptedDaemonClient((type) => {
+      if (type === 'listSessions') {
+        return { sessions: [], liveRelays: 0, runningRelays: 0 }
+      }
       throw new Error('request timed out')
     })
     constructedClients.push(incumbent)

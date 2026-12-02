@@ -174,9 +174,14 @@ async function placeSlotRuntime(
 }
 
 async function runNativePreflight(runtime: string, entry: string): Promise<string> {
+  const env = entry ? undefined : { ...process.env }
+  if (env) {
+    delete env.BUN_BE_BUN
+  }
   const result = await runProcess({
     program: runtime,
     args: entry ? [entry, ORCAD_NATIVE_PREFLIGHT_FLAG] : [ORCAD_NATIVE_PREFLIGHT_FLAG],
+    ...(env ? { env } : {}),
     timeoutMs: NATIVE_PREFLIGHT_TIMEOUT_MS
   })
   return result.stdout

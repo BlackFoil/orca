@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs'
-import { access, mkdir, mkdtemp, realpath, rename } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, realpath, rename } from 'node:fs/promises'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { runProcess } from '@orca/process-host'
 import { cloneMacTree } from '../../../filesystem/macos-tree-clone'
@@ -191,10 +191,11 @@ export async function materializeMacRustDaemonBundle(
       () => true,
       () => false
     )
-  if (await pathExists(directory)) {
+  if (await pathExists(execPath)) {
     return { directory, execPath }
   }
   await mkdir(root, { recursive: true, mode: 0o700 })
+  await chmod(root, 0o700).catch(() => {})
   const staging = await mkdtemp(join(root, `${name}.staging-${process.pid}-`))
   try {
     const stagedBundle = join(staging, 'app.noindex', MAC_RUST_TERMINAL_HOST_BUNDLE)

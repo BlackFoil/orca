@@ -15,7 +15,8 @@ async function rebindAndConnectCanonical(
   stagedClient: DaemonClient,
   params: RustDaemonLaunchParams,
   cleanupStagingFiles: () => Promise<void>,
-  deadlineMs: number
+  deadlineMs: number,
+  onRebound: () => void
 ): Promise<DaemonClient> {
   let rebound = false
   while (Date.now() < deadlineMs) {
@@ -34,6 +35,7 @@ async function rebindAndConnectCanonical(
         Math.max(1_000, Math.min(5_000, remainingMs))
       )
       rebound = true
+      onRebound()
       break
     } catch {
       await new Promise((r) => setTimeout(r, 40))
@@ -57,6 +59,23 @@ async function rebindAndConnectCanonical(
   return canonicalClient
 }
 
+type IncumbentSessionSummary = {
+  sessions?: { isAlive?: boolean }[]
+  liveRelays?: number
+  runningRelays?: number
+}
+
+function incumbentHasLiveRelays(summary: IncumbentSessionSummary | null): boolean {
+  return (summary?.liveRelays ?? 0) > 0 || (summary?.runningRelays ?? 0) > 0
+}
+
+async function canForceRetireIncumbentSafely(incumbent: DaemonClient): Promise<boolean> {
+  const summary = await incumbent
+    .request<IncumbentSessionSummary>('listSessions', undefined, 2_000)
+    .catch(() => null)
+  return summary !== null && !incumbentHasLiveRelays(summary)
+}
+
 /**
  * Moves all live Unix PTYs from an incumbent daemon (Node or older Rust) into a fresh
  * `orca-terminal-host` via SCM_RIGHTS without killing any running shells, then atomically
@@ -74,6 +93,28 @@ export async function tryLiveHandoverToRustDaemon(
   if (!existingEntry || existingEntry === binPath) {
     return null
   }
+  const incumbent = new DaemonClient({
+    socketPath: params.socketPath,
+    tokenPath: params.tokenPath
+  })
+  try {
+    await incumbent.ensureConnectedWithin(3_000)
+    // Preflight live chat relays before staging: older Node incumbents (e.g. v1.4.287) ignore
+    // `exportSessions({ retire: true })` and would kill live kept chat agents on shutdown.
+    const preflight = await incumbent.request<IncumbentSessionSummary>(
+      'listSessions',
+      undefined,
+      3_000
+    )
+    if (incumbentHasLiveRelays(preflight)) {
+      incumbent.disconnect()
+      return null
+    }
+  } catch {
+    incumbent.disconnect()
+    return null
+  }
+
   beforeHandover?.()
   const shortId = randomBytes(4).toString('hex')
   const sockDir = dirname(params.socketPath)
@@ -95,6 +136,7 @@ export async function tryLiveHandoverToRustDaemon(
     binPath
   )
   if (!staged) {
+    incumbent.disconnect()
     await cleanupStagingFiles()
     return null
   }
@@ -102,13 +144,8 @@ export async function tryLiveHandoverToRustDaemon(
   let exportedCount = 0
   let exportDispatched = false
   let rebound = false
-  const incumbent = new DaemonClient({
-    socketPath: params.socketPath,
-    tokenPath: params.tokenPath
-  })
   try {
     const stagingToken = (await readFile(stagingTokenPath, 'utf8')).trim()
-    await incumbent.ensureConnectedWithin(3_000)
     // `retire: true` asks the incumbent to refuse up front while relays, other clients, or
     // in-flight spawns are live, and to retire atomically once every session is exported.
     const exportOnce = async (
@@ -140,7 +177,7 @@ export async function tryLiveHandoverToRustDaemon(
       exportedCount += more?.exported ?? 0
     }
     if (!retiring) {
-      if (exportedCount > 0) {
+      if (exportedCount > 0 && (await canForceRetireIncumbentSafely(incumbent))) {
         console.warn(
           '[daemon] incumbent refused to retire after session export; forcing retirement'
         )
@@ -157,9 +194,11 @@ export async function tryLiveHandoverToRustDaemon(
       staged.client,
       params,
       cleanupStagingFiles,
-      rebindDeadline
+      rebindDeadline,
+      () => {
+        rebound = true
+      }
     )
-    rebound = true
     trackRustNativeDaemonLaunch({
       daemon: 'terminal_host',
       outcome: 'handover_succeeded',
@@ -197,7 +236,7 @@ export async function tryLiveHandoverToRustDaemon(
         const retired = await incumbent
           .request<{ retiring?: boolean }>('shutdownIfIdle', undefined, 2_000)
           .catch(() => null)
-        if (retired?.retiring !== true) {
+        if (retired?.retiring !== true && (await canForceRetireIncumbentSafely(incumbent))) {
           await incumbent.request('shutdown', { killSessions: false }, 2_000).catch(() => {})
         }
         incumbent.disconnect()
@@ -205,7 +244,10 @@ export async function tryLiveHandoverToRustDaemon(
           staged.client,
           params,
           cleanupStagingFiles,
-          Date.now() + 10_000
+          Date.now() + 10_000,
+          () => {
+            rebound = true
+          }
         )
         trackRustNativeDaemonLaunch({
           daemon: 'terminal_host',
@@ -239,9 +281,9 @@ export async function tryLiveHandoverToRustDaemon(
         error
       )
       if (staged.shutdown) {
-        await staged.shutdown()
+        await staged.shutdown().catch(() => {})
       } else if (staged.child) {
-        await terminateLaunchedDaemonChild(staged.child)
+        await terminateLaunchedDaemonChild(staged.child).catch(() => {})
       }
       await cleanupStagingFiles()
     } else if (rebound) {
